@@ -16,6 +16,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Package manager is **bun** (not npm/yarn/pnpm). Rust protocol regression tests cover full configuration parsing, calibration reports, state/parameter boundaries, command acknowledgements, telemetry frames, stream/ack isolation, and stale state-report handling. History and CSV tests use Bun with Node's test/assert APIs; there is no frontend UI test suite.
 
+### Release build targets
+
+`.github/workflows/publish.yml` publishes raw Tauri executables for:
+
+- Windows x64: `x86_64-pc-windows-msvc`
+- Linux x64: `x86_64-unknown-linux-gnu`
+- macOS Intel: `x86_64-apple-darwin`
+- macOS Apple Silicon: `aarch64-apple-darwin`
+
 ## 工作流程
 
 - 变更的需求需要即时更新到 CLAUDE.md，确保文档与代码保持一致。

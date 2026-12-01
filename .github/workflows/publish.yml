@@ -21,6 +21,14 @@ jobs:
           - platform: ubuntu-latest
             target: x86_64-unknown-linux-gnu
 
+          - platform: macos-15-intel
+            target: x86_64-apple-darwin
+            architecture: x86_64
+
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            architecture: arm64
+
     runs-on: ${{ matrix.platform }}
 
     steps:
@@ -59,8 +67,8 @@ jobs:
             target
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ matrix.target }}-cargo-
 
       - name: Install JS deps
         run: bun install
@@ -91,6 +99,13 @@ jobs:
           # copy exe and rename
           $EXE_NAME = "ipmesctool-windows-$VERSION.exe"
           Copy-Item -Path "src-tauri/target/${{ matrix.target }}/release/ipmesctool.exe" -Destination "$artifacts/$EXE_NAME" -Force
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p artifacts
+          cp "src-tauri/target/${{ matrix.target }}/release/ipmesctool" "artifacts/ipmesctool-macos-${{ matrix.architecture }}-${VERSION}"
 
       # ---------- 上传 Release ----------
       - name: Upload Release Assets
