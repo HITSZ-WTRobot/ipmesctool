@@ -8,7 +8,7 @@ import { STREAM_MODES } from "@/lib/telemetry-modes.ts";
 import { motorConnectedAtom } from "@/stores/motor.ts";
 import { appendSerialDataAtom } from "@/stores/serial.ts";
 
-export type StreamMode = "iabc" | "idq" | "speed" | "position" | "angle" | "observer_pos" | "observer_speed";
+export type StreamMode = "iabc" | "idq" | "speed" | "position" | "angle" | "observer_pos" | "observer_speed" | "observer_compare";
 export type TelemetryMode = "none" | StreamMode;
 export interface TelemetrySample {
   mode: StreamMode;
@@ -35,6 +35,7 @@ const emptyHistories = (): TelemetryHistories => ({
   angle: new TelemetryHistory(),
   observer_pos: new TelemetryHistory(),
   observer_speed: new TelemetryHistory(),
+  observer_compare: new TelemetryHistory(),
 });
 
 export const telemetryModeAtom = atom<TelemetryMode>("none");
@@ -80,7 +81,7 @@ const syncTelemetryConnectionAtom = atom(null, (get, set) => {
 const appendTelemetryAtom = atom(null, (get, set, batch: TelemetrySample[]) => {
   if (!get(motorConnectedAtom) || batch.length === 0) return;
   const grouped: Record<StreamMode, TelemetrySample[]> = {
-    iabc: [], idq: [], speed: [], position: [], angle: [], observer_pos: [], observer_speed: [],
+    iabc: [], idq: [], speed: [], position: [], angle: [], observer_pos: [], observer_speed: [], observer_compare: [],
   };
   let latestTime = get(latestTelemetryTimeAtom);
   for (const sample of batch) {

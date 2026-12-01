@@ -1,5 +1,5 @@
 use crate::calibration_parser::CalibrationState;
-use crate::command::{MotorConfigCommand, MotorRunCommand};
+use crate::command::{MotorConfigCommand, MotorRunCommand, SensorlessMode, CALIBRATION_ALL};
 use crate::config_parser::{EncoderDirection, EncoderType, MotorConfig};
 use crate::motor::{Motor, MotorDiagnostics, TelemetryState};
 use crate::serial::SerialDevice;
@@ -143,64 +143,218 @@ pub async fn refresh_motor_config(
 }
 
 #[tauri::command]
-pub async fn get_motor_diagnostics(state: tauri::State<'_, AppState>) -> Result<MotorDiagnostics, String> {
+pub async fn get_motor_diagnostics(
+    state: tauri::State<'_, AppState>,
+) -> Result<MotorDiagnostics, String> {
     with_motor!(state, |motor| Ok(motor.get_diagnostics().await))
 }
 
 #[tauri::command]
-pub async fn config_motor_flux_speed(speed: f32, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    with_motor!(state, |motor| motor.send_config_command(&MotorConfigCommand::ConfigFluxSpeed(speed)).await.map_err(|e| e.to_string()))
+pub async fn config_motor_flux_speed(
+    speed: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigFluxSpeed(speed))
+        .await
+        .map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
-pub async fn config_motor_speed_filter(frequency: f32, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    with_motor!(state, |motor| motor.send_config_command(&MotorConfigCommand::ConfigSpeedFilter(frequency)).await.map_err(|e| e.to_string()))
+pub async fn config_motor_speed_filter(
+    frequency: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigSpeedFilter(frequency))
+        .await
+        .map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
-pub async fn config_motor_current_filter(frequency: f32, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    with_motor!(state, |motor| motor.send_config_command(&MotorConfigCommand::ConfigCurrentFilter(frequency)).await.map_err(|e| e.to_string()))
+pub async fn config_motor_current_filter(
+    frequency: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigCurrentFilter(frequency))
+        .await
+        .map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
-pub async fn config_motor_speed_pll(frequency: f32, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    with_motor!(state, |motor| motor.send_config_command(&MotorConfigCommand::ConfigSpeedPll(frequency)).await.map_err(|e| e.to_string()))
+pub async fn config_motor_bus_thresholds(
+    on: f32,
+    off: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigBusThresholds { on, off })
+        .await
+        .map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
-pub async fn config_motor_hfi(voltage: f32, current_filter: f32, kp: f32, ki: f32, speed_filter: f32, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    with_motor!(state, |motor| motor.send_config_command(&MotorConfigCommand::ConfigHfi { voltage, current_filter, kp, ki, speed_filter }).await.map_err(|e| e.to_string()))
+pub async fn config_motor_current_curve(
+    low_ehz: f32,
+    low_cutoff: f32,
+    high_ehz: f32,
+    high_cutoff: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigCurrentCurve {
+            low_ehz,
+            low_cutoff,
+            high_ehz,
+            high_cutoff,
+        })
+        .await
+        .map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
-pub async fn config_motor_observer_flux(gamma: f32, kp: f32, ki: f32, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    with_motor!(state, |motor| motor.send_config_command(&MotorConfigCommand::ConfigObserverFlux { gamma, kp, ki }).await.map_err(|e| e.to_string()))
+pub async fn config_motor_current_bandwidth(
+    bandwidth: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigCurrentBandwidth(bandwidth))
+        .await
+        .map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
-pub async fn config_motor_observer_transition(low: f32, high: f32, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    with_motor!(state, |motor| motor.send_config_command(&MotorConfigCommand::ConfigObserverTransition { low, high }).await.map_err(|e| e.to_string()))
+pub async fn config_motor_speed_bandwidth(
+    bandwidth: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigSpeedBandwidth(bandwidth))
+        .await
+        .map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
-pub async fn config_motor_backup(enabled: bool, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    with_motor!(state, |motor| motor.send_config_command(&MotorConfigCommand::ConfigBackup(enabled)).await.map_err(|e| e.to_string()))
+pub async fn config_motor_encoder_voltage(
+    voltage: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigEncoderVoltage(voltage))
+        .await
+        .map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
-pub async fn motor_hfi_enable(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    with_motor!(state, |motor| motor.set_hfi_enabled(true).await.map_err(|e| e.to_string()))
+pub async fn config_motor_encoder_drag(
+    rpm: f32,
+    current: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigEncoderDrag { rpm, current })
+        .await
+        .map_err(|e| e.to_string()))
 }
 
 #[tauri::command]
-pub async fn motor_hfi_disable(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    with_motor!(state, |motor| motor.set_hfi_enabled(false).await.map_err(|e| e.to_string()))
+pub async fn config_motor_cogging(
+    enabled: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigCogging(enabled))
+        .await
+        .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub async fn clear_motor_cogging(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ClearCogging)
+        .await
+        .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub async fn motor_set_sensorless_mode(
+    mode: SensorlessMode,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .set_sensorless_mode(mode)
+        .await
+        .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub async fn get_motor_sensorless_mode(
+    state: tauri::State<'_, AppState>,
+) -> Result<SensorlessMode, String> {
+    with_motor!(state, |motor| motor
+        .get_sensorless_mode()
+        .await
+        .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub async fn config_motor_hfi(
+    voltage: f32,
+    current_filter: f32,
+    kp: f32,
+    ki: f32,
+    speed_filter: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigHfi {
+            voltage,
+            current_filter,
+            kp,
+            ki,
+            speed_filter
+        })
+        .await
+        .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub async fn config_motor_observer_flux(
+    gamma: f32,
+    kp: f32,
+    ki: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigObserverFlux { gamma, kp, ki })
+        .await
+        .map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub async fn config_motor_observer_transition(
+    low: f32,
+    high: f32,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    with_motor!(state, |motor| motor
+        .send_config_command(&MotorConfigCommand::ConfigObserverTransition { low, high })
+        .await
+        .map_err(|e| e.to_string()))
 }
 
 async fn release_disconnected_motor(state: &AppState, motor: &Arc<Motor>) {
-    if !motor.serial.connected.load(std::sync::atomic::Ordering::Relaxed) {
+    if !motor
+        .serial
+        .connected
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
         let mut current = state.motor.lock().await;
-        if current.as_ref().is_some_and(|active| Arc::ptr_eq(active, motor)) {
+        if current
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, motor))
+        {
             current.take();
         }
     }
@@ -331,10 +485,12 @@ pub async fn config_motor_id(id: u32, state: tauri::State<'_, AppState>) -> Resu
 
 #[tauri::command]
 pub async fn motor_calibration(
+    selection: Option<u8>,
     state: tauri::State<'_, AppState>,
 ) -> Result<CalibrationState, String> {
+    let selection = selection.unwrap_or(CALIBRATION_ALL);
     with_motor!(state, |motor| motor
-        .calibration()
+        .calibration(selection)
         .await
         .map_err(|e| e.to_string()))
 }
@@ -391,7 +547,10 @@ pub async fn send_serial_command(
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     with_motor!(state, |motor| {
-        let result = motor.send_raw_command(&command).await.map_err(|e| e.to_string());
+        let result = motor
+            .send_raw_command(&command)
+            .await
+            .map_err(|e| e.to_string());
         release_disconnected_motor(&state, &motor).await;
         result
     })

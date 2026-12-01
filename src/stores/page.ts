@@ -25,7 +25,7 @@ export const windowLockedAtom = atom<boolean>(false);
 
 export const PageGroups: PageGroup[] = [
   {
-    name: "Basic",
+    name: "设备",
     pages: [
       {
         id: "Basic.DeviceInfo",
@@ -34,15 +34,15 @@ export const PageGroups: PageGroup[] = [
     ],
   },
   {
-    name: "Motor",
+    name: "电机配置",
     pages: [
       {
         id: "Motor.PID",
-        name: "PID 设置",
+        name: "环路参数",
       },
       {
         id: "Motor.Encoder",
-        name: "编码器设置",
+        name: "编码器",
       },
       {
         id: "Motor.Calibration",
@@ -50,20 +50,20 @@ export const PageGroups: PageGroup[] = [
       },
       {
         id: "Motor.Observer",
-        name: "观测器",
+        name: "无感观测",
       },
     ],
   },
   {
-    name: "Debug",
+    name: "调试",
     pages: [
       {
-        name: "串口数据",
-        id: "Debug.Serial",
+        id: "Debug.Plot",
+        name: "波形图",
       },
       {
-        name: "波形图",
-        id: "Debug.Plot",
+        id: "Debug.Serial",
+        name: "串口数据",
       },
     ],
   },

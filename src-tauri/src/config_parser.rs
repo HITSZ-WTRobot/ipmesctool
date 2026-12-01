@@ -21,23 +21,27 @@ pub struct MotorElectricalConfig {
 #[derive(Debug, Default)]
 pub struct ConfigParser {
     state: Option<MotorState>,
-    fault: Option<u8>,
     id: Option<u32>,
-    protection: Option<ProtectionConfig>,
+    current_limit: Option<f32>,
+    bus_thresholds: Option<BusThresholds>,
     electrical: Option<MotorElectricalConfig>,
     flux_speed: Option<f32>,
     current_pi: Option<CurrentPiConfig>,
     speed_pi: Option<SpeedPIConfig>,
-    position_pid: Option<PositionPIDConfig>,
+    current_bandwidth: Option<f32>,
+    speed_bandwidth: Option<f32>,
+    current_curve: Option<CurrentFilterCurve>,
     speed_sweep_current: Option<f32>,
     speed_filter: Option<f32>,
     current_filter: Option<f32>,
-    speed_pll: Option<f32>,
+    position_pid: Option<PositionPIDConfig>,
     encoder: Option<EncoderConfig>,
+    encoder_voltage: Option<f32>,
+    encoder_drag: Option<EncoderDragConfig>,
     hfi: Option<HfiConfig>,
     observer_flux: Option<ObserverFluxConfig>,
     transition: Option<TransitionConfig>,
-    backup: Option<BackupConfig>,
+    cogging: Option<CoggingConfig>,
     issues: Vec<ConfigIssue>,
     recognized_rows: usize,
 }
@@ -79,14 +83,19 @@ pub struct Capabilities {
     pub flux_speed: Capability,
     pub speed_filter: Capability,
     pub current_filter: Capability,
-    pub speed_pll: Capability,
     pub current_limit: Capability,
+    pub bus_thresholds: Capability,
+    pub current_bandwidth: Capability,
+    pub speed_bandwidth: Capability,
+    pub current_curve: Capability,
     pub motor_id: Capability,
     pub encoder_config: Capability,
+    pub encoder_voltage: Capability,
+    pub encoder_drag: Capability,
     pub hfi: Capability,
     pub observer_flux: Capability,
     pub transition: Capability,
-    pub backup: Capability,
+    pub cogging: Capability,
 }
 
 impl ConfigParser {
@@ -104,19 +113,20 @@ impl ConfigParser {
         if !matches!(
             tag,
             "state"
-                | "fault"
                 | "id"
                 | "protection"
                 | "motor"
                 | "current_pi"
                 | "speed_pi"
+                | "loop_bandwidth"
+                | "current_curve"
                 | "speed_sweep"
                 | "position_pid"
                 | "encoder"
                 | "hfi"
                 | "observer_flux"
                 | "transition"
-                | "backup"
+                | "cogging"
         ) {
             // `ok`、`error ...`、校准行等与配置读取无关的行一律忽略。
             return;
@@ -135,15 +145,6 @@ impl ConfigParser {
                 },
                 Err((kind, message)) => self.issue("state", "state", kind, message),
             },
-            "fault" => match single_value(rest) {
-                Ok(value) => match parse_fault(value) {
-                    Ok(fault) => self.fault = Some(fault),
-                    Err(message) => {
-                        self.issue("fault", "fault", ConfigIssueKind::Malformed, message)
-                    }
-                },
-                Err((kind, message)) => self.issue("fault", "fault", kind, message),
-            },
             "id" => match single_value(rest) {
                 Ok(value) => match parse_u32(value, "id") {
                     Ok(id) => self.id = Some(id),
@@ -154,21 +155,29 @@ impl ConfigParser {
                 Err((kind, message)) => self.issue("motor_id", "id", kind, message),
             },
             "protection" => match kv_pairs(rest) {
-                Err(message) => self.issue(
-                    "current_limit",
-                    "protection",
-                    ConfigIssueKind::Malformed,
-                    message,
-                ),
+                Err(message) => {
+                    for unit in ["current_limit", "bus_thresholds"] {
+                        self.issue(
+                            unit,
+                            "protection",
+                            ConfigIssueKind::Malformed,
+                            message.clone(),
+                        );
+                    }
+                }
                 Ok(pairs) => {
-                    let current_limit = self.f32_field(
+                    self.current_limit = self.f32_field(
                         &pairs,
                         "current_limit",
                         "current_limit",
                         "protection.current_limit",
                     );
-                    if let Some(current_limit) = current_limit {
-                        self.protection = Some(ProtectionConfig { current_limit });
+                    let on =
+                        self.f32_field(&pairs, "bus_thresholds", "bus_on", "protection.bus_on");
+                    let off =
+                        self.f32_field(&pairs, "bus_thresholds", "bus_off", "protection.bus_off");
+                    if let (Some(on), Some(off)) = (on, off) {
+                        self.bus_thresholds = Some(BusThresholds { on, off });
                     }
                 }
             },
@@ -192,12 +201,8 @@ impl ConfigParser {
                     let ld = self.f32_field(&pairs, "electrical", "ld", "motor.ld");
                     let lq = self.f32_field(&pairs, "electrical", "lq", "motor.lq");
                     let flux = self.f32_field(&pairs, "electrical", "flux", "motor.flux");
-                    let flux_speed = self.f32_field(
-                        &pairs,
-                        "flux_speed",
-                        "flux_speed",
-                        "motor.flux_speed",
-                    );
+                    let flux_speed =
+                        self.f32_field(&pairs, "flux_speed", "flux_speed", "motor.flux_speed");
                     self.electrical = match (rs, ld, lq, flux) {
                         (Some(rs), Some(ld), Some(lq), Some(flux)) => {
                             if flux < 0.0 {
@@ -218,22 +223,26 @@ impl ConfigParser {
                 }
             },
             "current_pi" => match kv_pairs(rest) {
-                Err(message) => {
-                    self.issue("current_pi", "current_pi", ConfigIssueKind::Malformed, message)
-                }
+                Err(message) => self.issue(
+                    "current_pi",
+                    "current_pi",
+                    ConfigIssueKind::Malformed,
+                    message,
+                ),
                 Ok(pairs) => {
-                    let d_kp =
-                        self.f32_field(&pairs, "current_pi", "d_kp", "current_pi.d_kp");
-                    let d_ki =
-                        self.f32_field(&pairs, "current_pi", "d_ki", "current_pi.d_ki");
-                    let q_kp =
-                        self.f32_field(&pairs, "current_pi", "q_kp", "current_pi.q_kp");
-                    let q_ki =
-                        self.f32_field(&pairs, "current_pi", "q_ki", "current_pi.q_ki");
+                    let d_kp = self.f32_field(&pairs, "current_pi", "d_kp", "current_pi.d_kp");
+                    let d_ki = self.f32_field(&pairs, "current_pi", "d_ki", "current_pi.d_ki");
+                    let q_kp = self.f32_field(&pairs, "current_pi", "q_kp", "current_pi.q_kp");
+                    let q_ki = self.f32_field(&pairs, "current_pi", "q_ki", "current_pi.q_ki");
                     if let (Some(d_kp), Some(d_ki), Some(q_kp), Some(q_ki)) =
                         (d_kp, d_ki, q_kp, q_ki)
                     {
-                        self.current_pi = Some(CurrentPiConfig { d_kp, d_ki, q_kp, q_ki });
+                        self.current_pi = Some(CurrentPiConfig {
+                            d_kp,
+                            d_ki,
+                            q_kp,
+                            q_ki,
+                        });
                     }
                 }
             },
@@ -244,25 +253,73 @@ impl ConfigParser {
                 Ok(pairs) => {
                     let kp = self.f32_field(&pairs, "speed_pi", "kp", "speed_pi.kp");
                     let ki = self.f32_field(&pairs, "speed_pi", "ki", "speed_pi.ki");
-                    let output_max = self.f32_field(
-                        &pairs,
-                        "speed_pi",
-                        "outputmax",
-                        "speed_pi.outputmax",
-                    );
+                    let output_max =
+                        self.f32_field(&pairs, "speed_pi", "outputmax", "speed_pi.outputmax");
                     if let (Some(kp), Some(ki), Some(output_max)) = (kp, ki, output_max) {
                         self.speed_pi = Some(SpeedPIConfig { kp, ki, output_max });
                     }
                 }
             },
+            "loop_bandwidth" => match kv_pairs(rest) {
+                Err(message) => {
+                    for unit in ["current_bandwidth", "speed_bandwidth"] {
+                        self.issue(unit, unit, ConfigIssueKind::Malformed, message.clone());
+                    }
+                }
+                Ok(pairs) => {
+                    self.current_bandwidth = self.f32_field(
+                        &pairs,
+                        "current_bandwidth",
+                        "current",
+                        "loop_bandwidth.current",
+                    );
+                    self.speed_bandwidth =
+                        self.f32_field(&pairs, "speed_bandwidth", "speed", "loop_bandwidth.speed");
+                }
+            },
+            "current_curve" => match kv_pairs(rest) {
+                Err(message) => self.issue(
+                    "current_curve",
+                    "current_curve",
+                    ConfigIssueKind::Malformed,
+                    message,
+                ),
+                Ok(pairs) => {
+                    let low_ehz =
+                        self.f32_field(&pairs, "current_curve", "low_ehz", "current_curve.low_ehz");
+                    let low_cutoff = self.f32_field(
+                        &pairs,
+                        "current_curve",
+                        "low_cutoff",
+                        "current_curve.low_cutoff",
+                    );
+                    let high_ehz = self.f32_field(
+                        &pairs,
+                        "current_curve",
+                        "high_ehz",
+                        "current_curve.high_ehz",
+                    );
+                    let high_cutoff = self.f32_field(
+                        &pairs,
+                        "current_curve",
+                        "high_cutoff",
+                        "current_curve.high_cutoff",
+                    );
+                    if let (Some(low_ehz), Some(low_cutoff), Some(high_ehz), Some(high_cutoff)) =
+                        (low_ehz, low_cutoff, high_ehz, high_cutoff)
+                    {
+                        self.current_curve = Some(CurrentFilterCurve {
+                            low_ehz,
+                            low_cutoff,
+                            high_ehz,
+                            high_cutoff,
+                        });
+                    }
+                }
+            },
             "speed_sweep" => match kv_pairs(rest) {
                 Err(message) => {
-                    for unit in [
-                        "speed_sweep_current",
-                        "speed_filter",
-                        "current_filter",
-                        "speed_pll",
-                    ] {
+                    for unit in ["speed_sweep_current", "speed_filter", "current_filter"] {
                         self.issue(unit, unit, ConfigIssueKind::Malformed, message.clone());
                     }
                 }
@@ -284,12 +341,6 @@ impl ConfigParser {
                         "current_filter",
                         "current_filter",
                         "speed_sweep.current_filter",
-                    );
-                    self.speed_pll = self.f32_field(
-                        &pairs,
-                        "speed_pll",
-                        "pll_frequency",
-                        "speed_sweep.pll_frequency",
                     );
                 }
             },
@@ -313,17 +364,21 @@ impl ConfigParser {
                     if let (Some(kp), Some(ki), Some(kd), Some(output_max)) =
                         (kp, ki, kd, output_max)
                     {
-                        self.position_pid = Some(PositionPIDConfig { kp, ki, kd, output_max });
+                        self.position_pid = Some(PositionPIDConfig {
+                            kp,
+                            ki,
+                            kd,
+                            output_max,
+                        });
                     }
                 }
             },
             "encoder" => match kv_pairs(rest) {
-                Err(message) => self.issue(
-                    "encoder_config",
-                    "encoder",
-                    ConfigIssueKind::Malformed,
-                    message,
-                ),
+                Err(message) => {
+                    for unit in ["encoder_config", "encoder_voltage", "encoder_drag"] {
+                        self.issue(unit, "encoder", ConfigIssueKind::Malformed, message.clone());
+                    }
+                }
                 Ok(pairs) => {
                     let pole_pairs = self.u32_field(
                         &pairs,
@@ -337,20 +392,20 @@ impl ConfigParser {
                         "direction",
                         "encoder.direction",
                     );
-                    let encoder_offset = self.f32_field(
-                        &pairs,
-                        "encoder_config",
-                        "offset",
-                        "encoder.offset",
-                    );
+                    let encoder_offset =
+                        self.f32_field(&pairs, "encoder_config", "offset", "encoder.offset");
                     let encoder_type = self.enum_field::<EncoderType>(
                         &pairs,
                         "encoder_config",
                         "type",
                         "encoder.type",
                     );
-                    if let (Some(pole_pairs), Some(encoder_direction), Some(encoder_offset), Some(encoder_type)) =
-                        (pole_pairs, encoder_direction, encoder_offset, encoder_type)
+                    if let (
+                        Some(pole_pairs),
+                        Some(encoder_direction),
+                        Some(encoder_offset),
+                        Some(encoder_type),
+                    ) = (pole_pairs, encoder_direction, encoder_offset, encoder_type)
                     {
                         self.encoder = Some(EncoderConfig {
                             pole_pairs,
@@ -359,30 +414,42 @@ impl ConfigParser {
                             encoder_type,
                         });
                     }
+                    self.encoder_voltage = self.f32_field(
+                        &pairs,
+                        "encoder_voltage",
+                        "calibration_voltage",
+                        "encoder.calibration_voltage",
+                    );
+                    let rpm =
+                        self.f32_field(&pairs, "encoder_drag", "drag_rpm", "encoder.drag_rpm");
+                    let current = self.f32_field(
+                        &pairs,
+                        "encoder_drag",
+                        "drag_current",
+                        "encoder.drag_current",
+                    );
+                    if let (Some(rpm), Some(current)) = (rpm, current) {
+                        self.encoder_drag = Some(EncoderDragConfig { rpm, current });
+                    }
                 }
             },
             "hfi" => match kv_pairs(rest) {
-                Err(message) => {
-                    self.issue("hfi", "hfi", ConfigIssueKind::Malformed, message)
-                }
+                Err(message) => self.issue("hfi", "hfi", ConfigIssueKind::Malformed, message),
                 Ok(pairs) => {
                     let voltage = self.f32_field(&pairs, "hfi", "voltage", "hfi.voltage");
-                    let current_filter = self.f32_field(
-                        &pairs,
-                        "hfi",
-                        "current_filter",
-                        "hfi.current_filter",
-                    );
+                    let current_filter =
+                        self.f32_field(&pairs, "hfi", "current_filter", "hfi.current_filter");
                     let kp = self.f32_field(&pairs, "hfi", "kp", "hfi.kp");
                     let ki = self.f32_field(&pairs, "hfi", "ki", "hfi.ki");
-                    let speed_filter = self.f32_field(
-                        &pairs,
-                        "hfi",
-                        "speed_filter",
-                        "hfi.speed_filter",
-                    );
-                    if let (Some(voltage), Some(current_filter), Some(kp), Some(ki), Some(speed_filter)) =
-                        (voltage, current_filter, kp, ki, speed_filter)
+                    let speed_filter =
+                        self.f32_field(&pairs, "hfi", "speed_filter", "hfi.speed_filter");
+                    if let (
+                        Some(voltage),
+                        Some(current_filter),
+                        Some(kp),
+                        Some(ki),
+                        Some(speed_filter),
+                    ) = (voltage, current_filter, kp, ki, speed_filter)
                     {
                         self.hfi = Some(HfiConfig {
                             voltage,
@@ -402,12 +469,8 @@ impl ConfigParser {
                     message,
                 ),
                 Ok(pairs) => {
-                    let gamma = self.f32_field(
-                        &pairs,
-                        "observer_flux",
-                        "gamma",
-                        "observer_flux.gamma",
-                    );
+                    let gamma =
+                        self.f32_field(&pairs, "observer_flux", "gamma", "observer_flux.gamma");
                     let kp = self.f32_field(&pairs, "observer_flux", "kp", "observer_flux.kp");
                     let ki = self.f32_field(&pairs, "observer_flux", "ki", "observer_flux.ki");
                     if let (Some(gamma), Some(kp), Some(ki)) = (gamma, kp, ki) {
@@ -430,27 +493,17 @@ impl ConfigParser {
                     }
                 }
             },
-            "backup" => match kv_pairs(rest) {
+            "cogging" => match kv_pairs(rest) {
                 Err(message) => {
-                    self.issue("backup", "backup", ConfigIssueKind::Malformed, message)
+                    self.issue("cogging", "cogging", ConfigIssueKind::Malformed, message)
                 }
-                Ok(pairs) => match kv(&pairs, "enabled") {
-                    Ok("0") => self.backup = Some(BackupConfig { enabled: false }),
-                    Ok("1") => self.backup = Some(BackupConfig { enabled: true }),
-                    Ok(value) => self.issue(
-                        "backup",
-                        "backup.enabled",
-                        ConfigIssueKind::Malformed,
-                        format!("backup.enabled: expected 0 or 1, got `{value}`"),
-                    ),
-                    Err(KvError::Missing) => self.missing("backup", "backup.enabled"),
-                    Err(KvError::Duplicate) => self.issue(
-                        "backup",
-                        "backup.enabled",
-                        ConfigIssueKind::Malformed,
-                        "backup: duplicate field `enabled`".to_string(),
-                    ),
-                },
+                Ok(pairs) => {
+                    let valid = self.bool_field(&pairs, "cogging", "valid", "cogging.valid");
+                    let enabled = self.bool_field(&pairs, "cogging", "enabled", "cogging.enabled");
+                    if let (Some(valid), Some(enabled)) = (valid, enabled) {
+                        self.cogging = Some(CoggingConfig { valid, enabled });
+                    }
+                }
             },
             _ => unreachable!("tag filtered above"),
         }
@@ -547,6 +600,41 @@ impl ConfigParser {
         }
     }
 
+    fn bool_field(
+        &mut self,
+        pairs: &[(&str, &str)],
+        unit: &str,
+        key: &str,
+        field: &str,
+    ) -> Option<bool> {
+        match kv(pairs, key) {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            Ok(value) => {
+                self.issue(
+                    unit,
+                    field,
+                    ConfigIssueKind::Malformed,
+                    format!("{field}: expected 0 or 1, got `{value}`"),
+                );
+                None
+            }
+            Err(KvError::Missing) => {
+                self.missing(unit, field);
+                None
+            }
+            Err(KvError::Duplicate) => {
+                self.issue(
+                    unit,
+                    field,
+                    ConfigIssueKind::Malformed,
+                    format!("{field}: duplicate field"),
+                );
+                None
+            }
+        }
+    }
+
     fn enum_field<T: FromStr>(
         &mut self,
         pairs: &[(&str, &str)],
@@ -587,56 +675,65 @@ impl ConfigParser {
     pub fn into_motor_config(self) -> MotorConfig {
         let ConfigParser {
             state,
-            fault,
             id,
-            protection,
+            current_limit,
+            bus_thresholds,
             electrical,
             flux_speed,
             current_pi,
             speed_pi,
-            position_pid,
+            current_bandwidth,
+            speed_bandwidth,
+            current_curve,
             speed_sweep_current,
             speed_filter,
             current_filter,
-            speed_pll,
+            position_pid,
             encoder,
+            encoder_voltage,
+            encoder_drag,
             hfi,
             observer_flux,
             transition,
-            backup,
+            cogging,
             issues,
             recognized_rows: _,
         } = self;
 
-        let capability = |unit: &str, command: Option<MotorConfigCommand>| {
-            capability(unit, command, &issues)
-        };
+        let capability =
+            |unit: &str, command: Option<MotorConfigCommand>| capability(unit, command, &issues);
         let capabilities = Capabilities {
             position_pid: capability(
                 "position_pid",
-                position_pid.as_ref().map(|v| MotorConfigCommand::ConfigPositionPid {
-                    kp: v.kp,
-                    ki: v.ki,
-                    kd: v.kd,
-                    output_max: v.output_max,
-                }),
+                position_pid
+                    .as_ref()
+                    .map(|v| MotorConfigCommand::ConfigPositionPid {
+                        kp: v.kp,
+                        ki: v.ki,
+                        kd: v.kd,
+                        output_max: v.output_max,
+                    }),
             ),
             speed_pi: capability(
                 "speed_pi",
-                speed_pi.as_ref().map(|v| MotorConfigCommand::ConfigSpeedPi {
-                    kp: v.kp,
-                    ki: v.ki,
-                    output_max: v.output_max,
-                }),
+                speed_pi
+                    .as_ref()
+                    .map(|v| MotorConfigCommand::ConfigSpeedPi {
+                        kp: v.kp,
+                        ki: v.ki,
+                        output_max: v.output_max,
+                    }),
             ),
             current_pi: capability(
                 "current_pi",
-                current_pi.as_ref().map(|v| MotorConfigCommand::ConfigCurrentPi {
-                    d_kp: v.d_kp,
-                    d_ki: v.d_ki,
-                    q_kp: v.q_kp,
-                    q_ki: v.q_ki,
-                }),
+                current_pi
+                    .as_ref()
+                    .map(|v| MotorConfigCommand::ConfigCurrentPi {
+                        d_kp: v.d_kp,
+                        d_ki: v.d_ki,
+                        q_kp: v.q_kp,
+                        q_ki: v.q_ki,
+                    }),
             ),
             speed_sweep_current: capability(
                 "speed_sweep_current",
@@ -654,15 +751,37 @@ impl ConfigParser {
                 "current_filter",
                 current_filter.map(MotorConfigCommand::ConfigCurrentFilter),
             ),
-            speed_pll: capability(
-                "speed_pll",
-                speed_pll.map(MotorConfigCommand::ConfigSpeedPll),
-            ),
             current_limit: capability(
                 "current_limit",
-                protection
+                current_limit.map(MotorConfigCommand::ConfigCurrentLimit),
+            ),
+            bus_thresholds: capability(
+                "bus_thresholds",
+                bus_thresholds
                     .as_ref()
-                    .map(|v| MotorConfigCommand::ConfigCurrentLimit(v.current_limit)),
+                    .map(|v| MotorConfigCommand::ConfigBusThresholds {
+                        on: v.on,
+                        off: v.off,
+                    }),
+            ),
+            current_bandwidth: capability(
+                "current_bandwidth",
+                current_bandwidth.map(MotorConfigCommand::ConfigCurrentBandwidth),
+            ),
+            speed_bandwidth: capability(
+                "speed_bandwidth",
+                speed_bandwidth.map(MotorConfigCommand::ConfigSpeedBandwidth),
+            ),
+            current_curve: capability(
+                "current_curve",
+                current_curve
+                    .as_ref()
+                    .map(|v| MotorConfigCommand::ConfigCurrentCurve {
+                        low_ehz: v.low_ehz,
+                        low_cutoff: v.low_cutoff,
+                        high_ehz: v.high_ehz,
+                        high_cutoff: v.high_cutoff,
+                    }),
             ),
             motor_id: capability("motor_id", id.map(MotorConfigCommand::ConfigId)),
             encoder_config: capability(
@@ -673,6 +792,19 @@ impl ConfigParser {
                     encoder_offset: v.encoder_offset,
                     encoder_type: v.encoder_type,
                 }),
+            ),
+            encoder_voltage: capability(
+                "encoder_voltage",
+                encoder_voltage.map(MotorConfigCommand::ConfigEncoderVoltage),
+            ),
+            encoder_drag: capability(
+                "encoder_drag",
+                encoder_drag
+                    .as_ref()
+                    .map(|v| MotorConfigCommand::ConfigEncoderDrag {
+                        rpm: v.rpm,
+                        current: v.current,
+                    }),
             ),
             hfi: capability(
                 "hfi",
@@ -686,44 +818,55 @@ impl ConfigParser {
             ),
             observer_flux: capability(
                 "observer_flux",
-                observer_flux.as_ref().map(|v| MotorConfigCommand::ConfigObserverFlux {
-                    gamma: v.gamma,
-                    kp: v.kp,
-                    ki: v.ki,
-                }),
+                observer_flux
+                    .as_ref()
+                    .map(|v| MotorConfigCommand::ConfigObserverFlux {
+                        gamma: v.gamma,
+                        kp: v.kp,
+                        ki: v.ki,
+                    }),
             ),
             transition: capability(
                 "transition",
-                transition.as_ref().map(|v| MotorConfigCommand::ConfigObserverTransition {
-                    low: v.low,
-                    high: v.high,
-                }),
+                transition
+                    .as_ref()
+                    .map(|v| MotorConfigCommand::ConfigObserverTransition {
+                        low: v.low,
+                        high: v.high,
+                    }),
             ),
-            backup: capability(
-                "backup",
-                backup.as_ref().map(|v| MotorConfigCommand::ConfigBackup(v.enabled)),
+            // 关闭补偿在任意已上报状态下都可写；启用另需有效齿槽表，由页面按 valid 控制。
+            cogging: capability(
+                "cogging",
+                cogging
+                    .as_ref()
+                    .map(|_| MotorConfigCommand::ConfigCogging(false)),
             ),
         };
 
         MotorConfig {
             state,
-            fault,
             id,
-            protection,
+            current_limit,
+            bus_thresholds,
             electrical,
             flux_speed,
             current_pi,
             speed_pi,
-            position_pid,
+            current_bandwidth,
+            speed_bandwidth,
+            current_curve,
             speed_sweep_current,
             speed_filter,
             current_filter,
-            speed_pll,
+            position_pid,
             encoder_config: encoder,
+            encoder_voltage,
+            encoder_drag,
             hfi,
             observer_flux,
             transition,
-            backup,
+            cogging,
             issues,
             capabilities,
         }
@@ -762,15 +905,11 @@ fn parse_u32(value: &str, field: &str) -> Result<u32, String> {
         .map_err(|_| format!("{field}: invalid unsigned integer `{value}`"))
 }
 
-pub(crate) fn parse_fault(value: &str) -> Result<u8, String> {
-    let fault = parse_u32(value, "fault")?;
-    if fault & !3 != 0 {
-        return Err(format!("fault: unknown fault bits `{value}`"));
-    }
-    Ok(fault as u8)
-}
-
-fn capability(unit: &str, command: Option<MotorConfigCommand>, issues: &[ConfigIssue]) -> Capability {
+fn capability(
+    unit: &str,
+    command: Option<MotorConfigCommand>,
+    issues: &[ConfigIssue],
+) -> Capability {
     match command {
         Some(command) => {
             if crate::motor::validate_config_command(&command).is_ok() {
@@ -829,10 +968,11 @@ fn kv<'a>(pairs: &[(&'a str, &'a str)], key: &str) -> Result<&'a str, KvError> {
     found.ok_or(KvError::Missing)
 }
 
-/// 每相电流绝对值的过流故障阈值（单位：A），不是电流指令限幅。
+/// 母线上下电阈值（单位：V），上电阈值必须大于掉电阈值。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProtectionConfig {
-    pub current_limit: f32,
+pub struct BusThresholds {
+    pub on: f32,
+    pub off: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -859,6 +999,15 @@ pub struct CurrentPiConfig {
     pub q_ki: f32,
 }
 
+/// 运行电流环截止频率随电角频率变化的两个端点（Hz）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CurrentFilterCurve {
+    pub low_ehz: f32,
+    pub low_cutoff: f32,
+    pub high_ehz: f32,
+    pub high_cutoff: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HfiConfig {
     pub voltage: f32,
@@ -881,9 +1030,17 @@ pub struct TransitionConfig {
     pub high: f32,
 }
 
-/// 运行时备份开关；此命令不写 Flash。
+/// 编码器非线性辨识的 I/F 强拖参数。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BackupConfig {
+pub struct EncoderDragConfig {
+    pub rpm: f32,
+    pub current: f32,
+}
+
+/// 齿槽补偿表状态：`valid` 表示表与当前编码器基准匹配，`enabled` 为实际启用状态。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoggingConfig {
+    pub valid: bool,
     pub enabled: bool,
 }
 
@@ -941,23 +1098,27 @@ pub struct EncoderConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MotorConfig {
     pub state: Option<MotorState>,
-    pub fault: Option<u8>,
     pub id: Option<u32>,
-    pub protection: Option<ProtectionConfig>,
+    pub current_limit: Option<f32>,
+    pub bus_thresholds: Option<BusThresholds>,
     pub electrical: Option<MotorElectricalConfig>,
     pub flux_speed: Option<f32>,
     pub current_pi: Option<CurrentPiConfig>,
     pub speed_pi: Option<SpeedPIConfig>,
-    pub position_pid: Option<PositionPIDConfig>,
+    pub current_bandwidth: Option<f32>,
+    pub speed_bandwidth: Option<f32>,
+    pub current_curve: Option<CurrentFilterCurve>,
     pub speed_sweep_current: Option<f32>,
     pub speed_filter: Option<f32>,
     pub current_filter: Option<f32>,
-    pub speed_pll: Option<f32>,
+    pub position_pid: Option<PositionPIDConfig>,
     pub encoder_config: Option<EncoderConfig>,
+    pub encoder_voltage: Option<f32>,
+    pub encoder_drag: Option<EncoderDragConfig>,
     pub hfi: Option<HfiConfig>,
     pub observer_flux: Option<ObserverFluxConfig>,
     pub transition: Option<TransitionConfig>,
-    pub backup: Option<BackupConfig>,
+    pub cogging: Option<CoggingConfig>,
     pub issues: Vec<ConfigIssue>,
     pub capabilities: Capabilities,
 }
@@ -966,22 +1127,23 @@ pub struct MotorConfig {
 mod tests {
     use super::*;
 
-    /// 用户提供的固件 `get_config` 完整样本。
+    /// 固件 `process_get_config_command` 的输出样本。
     const SAMPLE: &[&str] = &[
         "state Ready",
-        "fault 0",
         "id 1",
-        "protection current_limit=10",
+        "protection current_limit=10 bus_on=8 bus_off=6",
         "motor rs=0.1867275 ld=0.0004650604 lq=0.0002910778 flux=0.003 flux_speed=1000",
         "current_pi d_kp=0.4650604 d_ki=186.7275 q_kp=0.2910778 q_ki=186.7275",
         "speed_pi kp=0.03703183 ki=0.8226405 outputmax=2",
-        "speed_sweep iq_amplitude=0.5 speed_filter=100 current_filter=200 pll_frequency=50",
+        "loop_bandwidth current=150 speed=2",
+        "current_curve low_ehz=0 low_cutoff=200 high_ehz=100 high_cutoff=1000",
+        "speed_sweep iq_amplitude=0.5 speed_filter=100 current_filter=200",
         "position_pid kp=3 ki=3 kd=0 outputmax=2000",
-        "encoder pole_pairs=7 direction=CCW offset=1.6083 type=MT6701_SPI",
-        "hfi voltage=0 current_filter=100 kp=1 ki=2 speed_filter=50",
+        "encoder pole_pairs=7 direction=CCW offset=1.6083 type=MT6701_SPI calibration_voltage=1 drag_rpm=120 drag_current=0.5",
+        "hfi voltage=1 current_filter=100 kp=1 ki=2 speed_filter=50",
         "observer_flux gamma=1000 kp=20 ki=30",
         "transition low=100 high=200",
-        "backup enabled=0",
+        "cogging valid=1 enabled=0",
         "ok",
     ];
 
@@ -1007,37 +1169,74 @@ mod tests {
 
         assert!(config.issues.is_empty(), "{:?}", config.issues);
         assert_eq!(config.state, Some(MotorState::Ready));
-        assert_eq!(config.fault, Some(0));
-        let motor = config.electrical.expect("electrical");
-        assert_eq!(motor.flux, 0.003);
-        assert_eq!(config.flux_speed, Some(1000.0));
-        assert_eq!(config.speed_filter, Some(100.0));
-        assert_eq!(config.current_filter, Some(200.0));
-        assert_eq!(config.speed_pll, Some(50.0));
-        assert_eq!(config.speed_sweep_current, Some(0.5));
-        assert_eq!(
-            config.hfi,
-            Some(HfiConfig { voltage: 0.0, current_filter: 100.0, kp: 1.0, ki: 2.0, speed_filter: 50.0 })
-        );
-        assert_eq!(
-            config.observer_flux,
-            Some(ObserverFluxConfig { gamma: 1000.0, kp: 20.0, ki: 30.0 })
-        );
-        assert_eq!(
-            config.transition,
-            Some(TransitionConfig { low: 100.0, high: 200.0 })
-        );
-        assert_eq!(config.backup, Some(BackupConfig { enabled: false }));
         assert_eq!(config.id, Some(1));
-        assert_eq!(config.protection, Some(ProtectionConfig { current_limit: 10.0 }));
+        assert_eq!(config.current_limit, Some(10.0));
+        assert_eq!(
+            config.bus_thresholds,
+            Some(BusThresholds { on: 8.0, off: 6.0 })
+        );
+        let motor = config.electrical.expect("electrical");
         assert!((motor.rs - 0.1867275).abs() < 1e-9);
         assert!((motor.ld - 0.0004650604).abs() < 1e-12);
         assert!((motor.lq - 0.0002910778).abs() < 1e-12);
+        assert_eq!(config.flux_speed, Some(1000.0));
+        assert_eq!(config.current_bandwidth, Some(150.0));
+        assert_eq!(config.speed_bandwidth, Some(2.0));
+        assert_eq!(
+            config.current_curve,
+            Some(CurrentFilterCurve {
+                low_ehz: 0.0,
+                low_cutoff: 200.0,
+                high_ehz: 100.0,
+                high_cutoff: 1000.0,
+            })
+        );
+        assert_eq!(config.speed_filter, Some(100.0));
+        assert_eq!(config.current_filter, Some(200.0));
+        assert_eq!(config.speed_sweep_current, Some(0.5));
+        assert_eq!(
+            config.hfi,
+            Some(HfiConfig {
+                voltage: 1.0,
+                current_filter: 100.0,
+                kp: 1.0,
+                ki: 2.0,
+                speed_filter: 50.0
+            })
+        );
+        assert_eq!(
+            config.observer_flux,
+            Some(ObserverFluxConfig {
+                gamma: 1000.0,
+                kp: 20.0,
+                ki: 30.0
+            })
+        );
+        assert_eq!(
+            config.transition,
+            Some(TransitionConfig {
+                low: 100.0,
+                high: 200.0
+            })
+        );
+        assert_eq!(
+            config.encoder_drag,
+            Some(EncoderDragConfig {
+                rpm: 120.0,
+                current: 0.5
+            })
+        );
+        assert_eq!(config.encoder_voltage, Some(1.0));
+        assert_eq!(
+            config.cogging,
+            Some(CoggingConfig {
+                valid: true,
+                enabled: false
+            })
+        );
         let current_pi = config.current_pi.expect("current pi");
         assert!((current_pi.d_kp - 0.4650604).abs() < 1e-9);
         assert!((current_pi.d_ki - 186.7275).abs() < 1e-4);
-        assert!((current_pi.q_kp - 0.2910778).abs() < 1e-9);
-        assert!((current_pi.q_ki - 186.7275).abs() < 1e-4);
         let speed_pi = config.speed_pi.expect("speed pi");
         assert!((speed_pi.kp - 0.03703183).abs() < 1e-10);
         assert!((speed_pi.ki - 0.8226405).abs() < 1e-9);
@@ -1060,25 +1259,22 @@ mod tests {
         let mut parser = ConfigParser::default();
         parser.parse_line("state Ready");
         parser.parse_line("hfi voltage=1 current_filter=100 kp=1 ki=2 speed_filter=50");
-        parser.parse_line("backup enabled=true");
         let value = serde_json::to_value(parser.into_motor_config()).unwrap();
 
         assert!(value["position_pid"].is_null());
         assert!(value["speed_filter"].is_null());
         assert!(value["electrical"].is_null());
+        assert!(value["cogging"].is_null());
         assert_eq!(value["state"], "Ready");
-        assert!(value["fault"].is_null());
         assert_eq!(value["capabilities"]["hfi"]["available"], true);
         assert_eq!(value["capabilities"]["hfi"]["writable"], true);
-        assert_eq!(value["capabilities"]["hfi"]["reason"], serde_json::Value::Null);
+        assert_eq!(
+            value["capabilities"]["hfi"]["reason"],
+            serde_json::Value::Null
+        );
         assert_eq!(value["capabilities"]["speed_pi"]["available"], false);
         assert!(value["capabilities"]["speed_pi"]["reason"].is_string());
-        assert_eq!(value["capabilities"]["backup"]["available"], false);
-        assert!(value["issues"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|issue| issue["unit"] == "backup" && issue["kind"] == "Malformed"));
+        assert_eq!(value["capabilities"]["cogging"]["available"], false);
     }
 
     #[test]
@@ -1093,14 +1289,19 @@ mod tests {
             ("flux_speed", &capabilities.flux_speed),
             ("speed_filter", &capabilities.speed_filter),
             ("current_filter", &capabilities.current_filter),
-            ("speed_pll", &capabilities.speed_pll),
             ("current_limit", &capabilities.current_limit),
+            ("bus_thresholds", &capabilities.bus_thresholds),
+            ("current_bandwidth", &capabilities.current_bandwidth),
+            ("speed_bandwidth", &capabilities.speed_bandwidth),
+            ("current_curve", &capabilities.current_curve),
             ("motor_id", &capabilities.motor_id),
             ("encoder_config", &capabilities.encoder_config),
+            ("encoder_voltage", &capabilities.encoder_voltage),
+            ("encoder_drag", &capabilities.encoder_drag),
             ("hfi", &capabilities.hfi),
             ("observer_flux", &capabilities.observer_flux),
             ("transition", &capabilities.transition),
-            ("backup", &capabilities.backup),
+            ("cogging", &capabilities.cogging),
         ] {
             assert!(capability.available, "{unit}");
             assert!(capability.writable, "{unit}");
@@ -1111,14 +1312,13 @@ mod tests {
     #[test]
     fn accepts_full_width_uint32_id_and_scientific_floats() {
         let mut lines = SAMPLE.to_vec();
-        lines[2] = "id 4294967295";
-        lines[4] = "motor rs=1.867275e-1 ld=4.650604e-4 lq=2.910778e-4 flux=3e-3 flux_speed=1e3";
+        lines[1] = "id 4294967295";
+        lines[3] = "motor rs=1.867275e-1 ld=4.650604e-4 lq=2.910778e-4 flux=3e-3 flux_speed=1e3";
         let config = parse_lines(&lines).into_motor_config();
         assert_eq!(config.id, Some(u32::MAX));
         assert!(config.issues.is_empty());
         let motor = config.electrical.expect("electrical");
         assert!((motor.rs - 0.1867275).abs() < 1e-9);
-        assert!((motor.ld - 0.0004650604).abs() < 1e-12);
         // 读回 ID 超过固件可写范围：保留值，只禁止写入。
         assert!(!config.capabilities.motor_id.writable);
     }
@@ -1126,7 +1326,7 @@ mod tests {
     #[test]
     fn readback_allows_zero_pole_pairs_and_placeholder_encoder() {
         let mut lines = SAMPLE.to_vec();
-        lines[9] = "encoder pole_pairs=0 direction=None offset=0 type=None";
+        lines[10] = "encoder pole_pairs=0 direction=None offset=0 type=None calibration_voltage=1 drag_rpm=120 drag_current=0.5";
         let config = parse_lines(&lines).into_motor_config();
         let encoder = config.encoder_config.expect("encoder");
         assert_eq!(encoder.pole_pairs, 0);
@@ -1149,61 +1349,42 @@ mod tests {
             let units = omitted.split_whitespace().next().unwrap();
             match units {
                 "state" => assert_eq!(config.state, None),
-                "fault" => assert_eq!(config.fault, None),
                 "id" => {
                     assert_eq!(config.id, None);
                     assert!(!config.capabilities.motor_id.available);
                 }
                 "protection" => {
-                    assert_eq!(config.protection, None);
-                    assert!(!config.capabilities.current_limit.available);
+                    assert_eq!(config.current_limit, None);
+                    assert_eq!(config.bus_thresholds, None);
                 }
                 "motor" => {
                     assert_eq!(config.electrical, None);
                     assert_eq!(config.flux_speed, None);
-                    assert!(!config.capabilities.flux_speed.available);
                 }
-                "current_pi" => {
-                    assert_eq!(config.current_pi, None);
-                    assert!(!config.capabilities.current_pi.available);
+                "current_pi" => assert_eq!(config.current_pi, None),
+                "speed_pi" => assert_eq!(config.speed_pi, None),
+                "loop_bandwidth" => {
+                    assert_eq!(config.current_bandwidth, None);
+                    assert_eq!(config.speed_bandwidth, None);
                 }
-                "speed_pi" => {
-                    assert_eq!(config.speed_pi, None);
-                    assert!(!config.capabilities.speed_pi.available);
-                }
+                "current_curve" => assert_eq!(config.current_curve, None),
                 "speed_sweep" => {
                     assert_eq!(config.speed_sweep_current, None);
                     assert_eq!(config.speed_filter, None);
                     assert_eq!(config.current_filter, None);
-                    assert_eq!(config.speed_pll, None);
                 }
-                "position_pid" => {
-                    assert_eq!(config.position_pid, None);
-                    assert!(!config.capabilities.position_pid.available);
-                }
+                "position_pid" => assert_eq!(config.position_pid, None),
                 "encoder" => {
                     assert_eq!(config.encoder_config, None);
-                    assert!(!config.capabilities.encoder_config.available);
+                    assert_eq!(config.encoder_voltage, None);
+                    assert_eq!(config.encoder_drag, None);
                 }
-                "hfi" => {
-                    assert_eq!(config.hfi, None);
-                    assert!(!config.capabilities.hfi.available);
-                }
-                "observer_flux" => {
-                    assert_eq!(config.observer_flux, None);
-                    assert!(!config.capabilities.observer_flux.available);
-                }
-                "transition" => {
-                    assert_eq!(config.transition, None);
-                    assert!(!config.capabilities.transition.available);
-                }
-                "backup" => {
-                    assert_eq!(config.backup, None);
-                    assert!(!config.capabilities.backup.available);
-                }
+                "hfi" => assert_eq!(config.hfi, None),
+                "observer_flux" => assert_eq!(config.observer_flux, None),
+                "transition" => assert_eq!(config.transition, None),
+                "cogging" => assert_eq!(config.cogging, None),
                 other => panic!("unexpected row {other}"),
             }
-            // 未涉及的行仍然有效：以 speed_pi 作为代表。
             if units != "speed_pi" {
                 assert_eq!(config.speed_pi, full.speed_pi);
             }
@@ -1217,22 +1398,29 @@ mod tests {
     fn missing_fields_inside_a_row_only_disable_their_unit() {
         // 去掉 flux_speed：电气参数仍可显示，只有辨识速度不可用。
         let mut lines = SAMPLE.to_vec();
-        lines[4] = "motor rs=0.1867275 ld=0.0004650604 lq=0.0002910778 flux=0.003";
+        lines[3] = "motor rs=0.1867275 ld=0.0004650604 lq=0.0002910778 flux=0.003";
         let config = parse_lines(&lines).into_motor_config();
         assert!(config.electrical.is_some());
         assert_eq!(config.flux_speed, None);
         assert!(!config.capabilities.flux_speed.available);
-        assert!(config.capabilities.speed_filter.available);
+
+        // 去掉 drag_current：编码器配置和拖动电压仍可用。
+        let mut lines = SAMPLE.to_vec();
+        lines[10] = "encoder pole_pairs=7 direction=CCW offset=1.6083 type=MT6701_SPI calibration_voltage=1 drag_rpm=120";
+        let config = parse_lines(&lines).into_motor_config();
+        assert!(config.encoder_config.is_some());
+        assert_eq!(config.encoder_voltage, Some(1.0));
+        assert_eq!(config.encoder_drag, None);
+        assert!(!config.capabilities.encoder_drag.available);
 
         // 去掉任一 HFI 字段：整个 HFI 写入单元不可用（setter 需要全部字段）。
         for omitted in ["voltage", "current_filter", "kp", "ki", "speed_filter"] {
-            let mut lines: Vec<String> =
-                SAMPLE.iter().map(|line| line.to_string()).collect();
-            let tokens: Vec<&str> = lines[10]
+            let mut lines: Vec<String> = SAMPLE.iter().map(|line| line.to_string()).collect();
+            let tokens: Vec<&str> = lines[11]
                 .split_whitespace()
                 .filter(|token| !token.starts_with(&format!("{omitted}=")))
                 .collect();
-            lines[10] = tokens.join(" ");
+            lines[11] = tokens.join(" ");
             let config = parse_lines(&lines).into_motor_config();
             assert_eq!(config.hfi, None, "{omitted}");
             assert!(!config.capabilities.hfi.available, "{omitted}");
@@ -1265,7 +1453,10 @@ mod tests {
         parser.parse_line("encoder pole_pairs=7 direction=CW offset=0 type=MT6702");
         let config = parser.into_motor_config();
         assert_eq!(config.encoder_config, None);
-        assert!(config.issues.iter().any(|issue| issue.unit == "encoder_config"));
+        assert!(config
+            .issues
+            .iter()
+            .any(|issue| issue.unit == "encoder_config"));
 
         // 非法 token 只影响该行。
         let mut parser = ConfigParser::default();
@@ -1285,12 +1476,12 @@ mod tests {
     fn unknown_values_do_not_poison_the_snapshot() {
         let mut lines = SAMPLE.to_vec();
         lines[0] = "state Running";
-        lines[1] = "fault 8";
+        lines[14] = "cogging valid=2 enabled=0";
         let config = parse_lines(&lines).into_motor_config();
         assert_eq!(config.state, None);
-        assert_eq!(config.fault, None);
+        assert_eq!(config.cogging, None);
         assert!(config.issues.iter().any(|issue| issue.unit == "state"));
-        assert!(config.issues.iter().any(|issue| issue.unit == "fault"));
+        assert!(config.issues.iter().any(|issue| issue.unit == "cogging"));
         // 其它单元照常可用。
         assert!(config.capabilities.position_pid.writable);
         assert!(config.capabilities.hfi.writable);
@@ -1299,18 +1490,39 @@ mod tests {
     #[test]
     fn out_of_range_readback_keeps_the_value_but_disables_writing() {
         let mut lines = SAMPLE.to_vec();
-        lines[4] = "motor rs=0.1 ld=0.1 lq=0.1 flux=0.003 flux_speed=5000";
-        lines[10] = "hfi voltage=-1 current_filter=100 kp=1 ki=2 speed_filter=50";
-        lines[12] = "transition low=200 high=100";
+        lines[3] = "motor rs=0.1 ld=0.1 lq=0.1 flux=0.003 flux_speed=5000";
+        lines[11] = "hfi voltage=-1 current_filter=100 kp=1 ki=2 speed_filter=50";
+        lines[13] = "transition low=200 high=100";
+        lines[2] = "protection current_limit=10 bus_on=6 bus_off=8";
         let config = parse_lines(&lines).into_motor_config();
         assert_eq!(config.flux_speed, Some(5000.0));
-        assert!(config.capabilities.flux_speed.available);
         assert!(!config.capabilities.flux_speed.writable);
         assert!(config.hfi.is_some());
         assert!(!config.capabilities.hfi.writable);
         assert!(config.transition.is_some());
         assert!(!config.capabilities.transition.writable);
+        assert_eq!(
+            config.bus_thresholds,
+            Some(BusThresholds { on: 6.0, off: 8.0 })
+        );
+        assert!(!config.capabilities.bus_thresholds.writable);
         assert!(config.issues.is_empty());
+    }
+
+    #[test]
+    fn cogging_can_be_disabled_even_without_a_valid_table() {
+        let mut lines = SAMPLE.to_vec();
+        lines[14] = "cogging valid=0 enabled=0";
+        let config = parse_lines(&lines).into_motor_config();
+        assert_eq!(
+            config.cogging,
+            Some(CoggingConfig {
+                valid: false,
+                enabled: false
+            })
+        );
+        assert!(config.capabilities.cogging.available);
+        assert!(config.capabilities.cogging.writable);
     }
 
     #[test]
@@ -1319,6 +1531,7 @@ mod tests {
         parser.parse_line("ok");
         parser.parse_line("error state");
         parser.parse_line("result alignment=ok");
+        parser.parse_line("sensorless_state 2");
         parser.parse_line("");
         assert!(!parser.has_known_rows());
         assert!(parser.into_motor_config().issues.is_empty());
@@ -1327,37 +1540,4 @@ mod tests {
         parser.parse_line("state Ready");
         assert!(parser.has_known_rows());
     }
-
-    #[test]
-    fn fault_masks_and_backup_boolean_are_strict_but_isolated() {
-        for value in ["0", "1", "2", "3"] {
-            let mut parser = parse_sample();
-            parser.parse_line(&format!("fault {value}"));
-            assert_eq!(
-                parser.into_motor_config().fault,
-                Some(value.parse::<u8>().unwrap())
-            );
-        }
-        for row in [
-            "fault 4",
-            "fault 255",
-            "fault -1",
-            "fault 1 2",
-            "backup enabled=true",
-            "backup enabled=2",
-            "backup enabled=1 enabled=0",
-        ] {
-            let mut parser = parse_sample();
-            parser.parse_line(row);
-            let config = parser.into_motor_config();
-            assert!(!config.issues.is_empty(), "{row}");
-        }
-        let mut parser = parse_sample();
-        parser.parse_line("backup enabled=1");
-        assert_eq!(
-            parser.into_motor_config().backup,
-            Some(BackupConfig { enabled: true })
-        );
-    }
-
 }

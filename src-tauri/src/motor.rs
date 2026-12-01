@@ -1,6 +1,7 @@
 use crate::calibration_parser::{CalibrationParser, CalibrationState, CalibrationStatus};
 use crate::command::{
-    MotorCalibrationCommand, MotorConfigCommand, MotorRunCommand, MotorState, MAX_MOTOR_ID,
+    MotorCalibrationCommand, MotorConfigCommand, MotorRunCommand, MotorSensorlessCommand,
+    MotorState, SensorlessMode, CALIBRATION_ALL, MAX_MOTOR_ID,
 };
 use crate::config_parser::{Capability, ConfigParser, MotorConfig};
 use crate::error::MotorError;
@@ -9,8 +10,8 @@ use crate::serial::{SerialDevice, TELEMETRY_CAPACITY};
 use crate::telemetry::{TelemetryMode, TelemetrySample};
 use log::warn;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::select;
@@ -54,9 +55,8 @@ struct DisconnectedEvent<'a> {
 #[serde(rename_all = "camelCase")]
 pub struct MotorDiagnostics {
     pub session_id: String,
-    pub fault: u8,
-    /// 0=Bypass, 1=Starting, 2=Observing, 3=VoltageLimit, 4=Invalid.
-    pub hfi_state: Option<u8>,
+    /// 0=Inactive, 1=Starting, 2=Observing, 3=VoltageLimit, 4=Invalid.
+    pub sensorless_state: Option<u8>,
 }
 
 /// 固件同步命令的结束标记：`ok` 或 `error <reason>`。
@@ -166,8 +166,27 @@ pub(crate) fn validate_config_command(cmd: &MotorConfigCommand) -> Result<(), Mo
                 ));
             }
         }
-        MotorConfigCommand::ConfigCurrentPi { d_kp, d_ki, q_kp, q_ki } => {
-            for (gain, name) in [(d_kp, "d_kp"), (d_ki, "d_ki"), (q_kp, "q_kp"), (q_ki, "q_ki")] {
+        MotorConfigCommand::ConfigBusThresholds { on, off } => {
+            require_finite(*on, "bus_on")?;
+            require_finite(*off, "bus_off")?;
+            if *off <= 0.0 || *on <= *off {
+                return Err(MotorError::InvalidParameter(
+                    "bus thresholds require 0 < off < on".to_string(),
+                ));
+            }
+        }
+        MotorConfigCommand::ConfigCurrentPi {
+            d_kp,
+            d_ki,
+            q_kp,
+            q_ki,
+        } => {
+            for (gain, name) in [
+                (d_kp, "d_kp"),
+                (d_ki, "d_ki"),
+                (q_kp, "q_kp"),
+                (q_ki, "q_ki"),
+            ] {
                 require_finite(*gain, name)?;
                 if *gain <= 0.0 {
                     return Err(MotorError::InvalidParameter(format!(
@@ -176,6 +195,75 @@ pub(crate) fn validate_config_command(cmd: &MotorConfigCommand) -> Result<(), Mo
                 }
             }
         }
+        MotorConfigCommand::ConfigCurrentCurve {
+            low_ehz,
+            low_cutoff,
+            high_ehz,
+            high_cutoff,
+        } => {
+            for (value, name) in [
+                (low_ehz, "low_ehz"),
+                (low_cutoff, "low_cutoff"),
+                (high_ehz, "high_ehz"),
+                (high_cutoff, "high_cutoff"),
+            ] {
+                require_finite(*value, name)?;
+            }
+            if *low_ehz < 0.0 || *high_ehz <= *low_ehz {
+                return Err(MotorError::InvalidParameter(
+                    "current curve requires 0 <= low_ehz < high_ehz".to_string(),
+                ));
+            }
+            if *low_cutoff <= 0.0 || *high_cutoff < *low_cutoff {
+                return Err(MotorError::InvalidParameter(
+                    "current curve requires 0 < low_cutoff <= high_cutoff".to_string(),
+                ));
+            }
+            if !(std::f32::consts::TAU * high_cutoff).is_finite() {
+                return Err(MotorError::InvalidParameter(
+                    "high_cutoff makes the firmware angular coefficient overflow".to_string(),
+                ));
+            }
+        }
+        MotorConfigCommand::ConfigCurrentBandwidth(bandwidth) => {
+            require_finite(*bandwidth, "current_bandwidth")?;
+            if *bandwidth <= 0.0 || *bandwidth > 5000.0 {
+                return Err(MotorError::InvalidParameter(
+                    "current bandwidth must be in (0, 5000] Hz".to_string(),
+                ));
+            }
+        }
+        MotorConfigCommand::ConfigSpeedBandwidth(bandwidth) => {
+            require_finite(*bandwidth, "speed_bandwidth")?;
+            if *bandwidth <= 0.0 || *bandwidth > 100.0 {
+                return Err(MotorError::InvalidParameter(
+                    "speed bandwidth must be in (0, 100] Hz".to_string(),
+                ));
+            }
+        }
+        MotorConfigCommand::ConfigEncoderVoltage(voltage) => {
+            require_finite(*voltage, "encoder_voltage")?;
+            if *voltage <= 0.0 {
+                return Err(MotorError::InvalidParameter(
+                    "encoder calibration voltage must be greater than zero".to_string(),
+                ));
+            }
+        }
+        MotorConfigCommand::ConfigEncoderDrag { rpm, current } => {
+            require_finite(*rpm, "drag_rpm")?;
+            require_finite(*current, "drag_current")?;
+            if *rpm <= 0.0 || *rpm > 3000.0 {
+                return Err(MotorError::InvalidParameter(
+                    "drag_rpm must be in (0, 3000]".to_string(),
+                ));
+            }
+            if *current <= 0.0 {
+                return Err(MotorError::InvalidParameter(
+                    "drag_current must be greater than zero".to_string(),
+                ));
+            }
+        }
+        MotorConfigCommand::ConfigCogging(_) | MotorConfigCommand::ClearCogging => {}
         MotorConfigCommand::ConfigEncoder {
             pole_pairs,
             encoder_direction,
@@ -213,8 +301,7 @@ pub(crate) fn validate_config_command(cmd: &MotorConfigCommand) -> Result<(), Mo
                 let range = match cmd {
                     MotorConfigCommand::ConfigFluxSpeed(_) => "flux speed must be in 100..=3000 mechanical rpm",
                     MotorConfigCommand::ConfigSpeedFilter(_) | MotorConfigCommand::ConfigCurrentFilter(_) => "frequency must be positive and 2*pi*frequency must remain finite",
-                    MotorConfigCommand::ConfigSpeedPll(_) => "frequency must be positive and (2*pi*frequency)^2 must remain finite",
-                    MotorConfigCommand::ConfigHfi { .. } => "HFI requires voltage >= 0, positive kp/ki, and filter frequencies in (0, 2500) Hz",
+                    MotorConfigCommand::ConfigHfi { .. } => "HFI requires voltage >= 0, positive kp/ki, current_filter in (0, 2000] Hz, speed_filter in (0, 2500) Hz",
                     MotorConfigCommand::ConfigObserverFlux { .. } => "observer requires gamma in (0, 1e12], kp in (0, 1e6], ki in (0, 1e8]",
                     MotorConfigCommand::ConfigObserverTransition { .. } => "transition requires 0 <= low < high <= 1000000 electrical rpm",
                     _ => "configuration values outside firmware range",
@@ -243,9 +330,29 @@ fn capability_for_command<'a>(
         MotorConfigCommand::ConfigCurrentLimit(_) => {
             ("current_limit", &config.capabilities.current_limit)
         }
-        MotorConfigCommand::ConfigCurrentPi { .. } => ("current_pi", &config.capabilities.current_pi),
+        MotorConfigCommand::ConfigBusThresholds { .. } => {
+            ("bus_thresholds", &config.capabilities.bus_thresholds)
+        }
+        MotorConfigCommand::ConfigCurrentPi { .. } => {
+            ("current_pi", &config.capabilities.current_pi)
+        }
+        MotorConfigCommand::ConfigCurrentCurve { .. } => {
+            ("current_curve", &config.capabilities.current_curve)
+        }
+        MotorConfigCommand::ConfigCurrentBandwidth(_) => {
+            ("current_bandwidth", &config.capabilities.current_bandwidth)
+        }
+        MotorConfigCommand::ConfigSpeedBandwidth(_) => {
+            ("speed_bandwidth", &config.capabilities.speed_bandwidth)
+        }
         MotorConfigCommand::ConfigEncoder { .. } => {
             ("encoder_config", &config.capabilities.encoder_config)
+        }
+        MotorConfigCommand::ConfigEncoderVoltage(_) => {
+            ("encoder_voltage", &config.capabilities.encoder_voltage)
+        }
+        MotorConfigCommand::ConfigEncoderDrag { .. } => {
+            ("encoder_drag", &config.capabilities.encoder_drag)
         }
         MotorConfigCommand::ConfigId(_) => ("motor_id", &config.capabilities.motor_id),
         MotorConfigCommand::ConfigFluxSpeed(_) => ("flux_speed", &config.capabilities.flux_speed),
@@ -255,7 +362,6 @@ fn capability_for_command<'a>(
         MotorConfigCommand::ConfigCurrentFilter(_) => {
             ("current_filter", &config.capabilities.current_filter)
         }
-        MotorConfigCommand::ConfigSpeedPll(_) => ("speed_pll", &config.capabilities.speed_pll),
         MotorConfigCommand::ConfigHfi { .. } => ("hfi", &config.capabilities.hfi),
         MotorConfigCommand::ConfigObserverFlux { .. } => {
             ("observer_flux", &config.capabilities.observer_flux)
@@ -263,7 +369,9 @@ fn capability_for_command<'a>(
         MotorConfigCommand::ConfigObserverTransition { .. } => {
             ("transition", &config.capabilities.transition)
         }
-        MotorConfigCommand::ConfigBackup(_) => ("backup", &config.capabilities.backup),
+        MotorConfigCommand::ConfigCogging(_) | MotorConfigCommand::ClearCogging => {
+            ("cogging", &config.capabilities.cogging)
+        }
     }
 }
 
@@ -338,17 +446,35 @@ fn prepare_run_command(
     Ok((command, Some(next_state)))
 }
 
-fn prepare_hfi_command(enabled: bool, state: &MotorState) -> Result<(String, Option<MotorState>), MotorError> {
-    if enabled && !matches!(state, MotorState::CurrentControl | MotorState::SpeedControl | MotorState::PositionControl) {
-        return Err(MotorError::InvalidState(format!("HFI enable requires CurrentControl, SpeedControl or PositionControl, current state {state}")));
+fn prepare_sensorless_command(
+    mode: SensorlessMode,
+    state: &MotorState,
+) -> Result<(String, Option<MotorState>), MotorError> {
+    if mode == SensorlessMode::Control {
+        return Err(MotorError::InvalidParameter(
+            "sensorless control mode is reserved and unsupported by the firmware".to_string(),
+        ));
     }
-    // Backup/voltage effectiveness is firmware-owned; an ack is not an HFI state report.
-    Ok((if enabled { "hfi_enable\r\n" } else { "hfi_disable\r\n" }.to_string(), None))
+    if !mode.allows_set(state) {
+        return Err(MotorError::InvalidState(format!(
+            "sensorless {} requires CurrentControl, SpeedControl or PositionControl, current state {state}",
+            mode.command_name()
+        )));
+    }
+    // Bypass also requires HFI voltage > 0; that prerequisite is firmware-owned.
+    let command = MotorSensorlessCommand::SetMode(mode)
+        .to_string(state)
+        .ok_or_else(|| {
+            MotorError::InvalidState("sensorless mode rejected in this state".to_string())
+        })?;
+    Ok((command, None))
 }
 
 fn prepare_iap_command(state: &MotorState) -> Result<(String, Option<MotorState>), MotorError> {
     if *state != MotorState::Ready {
-        return Err(MotorError::InvalidState(format!("IAP requires Ready state, current state {state}")));
+        return Err(MotorError::InvalidState(format!(
+            "IAP requires Ready state, current state {state}"
+        )));
     }
     Ok(("iap\r\n".to_string(), None))
 }
@@ -375,13 +501,22 @@ fn parse_raw_value(command: &str, name: &str) -> Result<f32, MotorError> {
 fn raw_numbers<const N: usize>(command: &str) -> Result<[f32; N], MotorError> {
     let mut tokens = command.split_whitespace();
     let name = tokens.next().unwrap_or_default();
-    let error = || MotorError::InvalidParameter(format!("{name} expects exactly {N} finite numeric arguments"));
+    let error = || {
+        MotorError::InvalidParameter(format!(
+            "{name} expects exactly {N} finite numeric arguments"
+        ))
+    };
     let mut values = [0.0; N];
     for value in &mut values {
-        *value = tokens.next().and_then(|v| v.parse().ok()).ok_or_else(error)?;
+        *value = tokens
+            .next()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(error)?;
         require_finite(*value, name)?;
     }
-    if tokens.next().is_some() { return Err(error()); }
+    if tokens.next().is_some() {
+        return Err(error());
+    }
     Ok(values)
 }
 
@@ -390,15 +525,53 @@ fn parse_raw_config_command(command: &str) -> Result<Option<MotorConfigCommand>,
     let mut tokens = command.split_whitespace();
     let name = tokens.next().unwrap_or_default();
     let config = match name {
-        "config_current_limit" => MotorConfigCommand::ConfigCurrentLimit(parse_raw_value(command, name)?),
-        "config_speed_sweep_current" => MotorConfigCommand::ConfigSpeedSweepCurrent(parse_raw_value(command, name)?),
+        "config_current_limit" => {
+            MotorConfigCommand::ConfigCurrentLimit(parse_raw_value(command, name)?)
+        }
+        "config_speed_sweep_current" => {
+            MotorConfigCommand::ConfigSpeedSweepCurrent(parse_raw_value(command, name)?)
+        }
         "config_flux_speed" => MotorConfigCommand::ConfigFluxSpeed(parse_raw_value(command, name)?),
-        "config_speed_filter" => MotorConfigCommand::ConfigSpeedFilter(parse_raw_value(command, name)?),
-        "config_current_filter" => MotorConfigCommand::ConfigCurrentFilter(parse_raw_value(command, name)?),
-        "config_speed_pll" => MotorConfigCommand::ConfigSpeedPll(parse_raw_value(command, name)?),
+        "config_speed_filter" => {
+            MotorConfigCommand::ConfigSpeedFilter(parse_raw_value(command, name)?)
+        }
+        "config_current_filter" => {
+            MotorConfigCommand::ConfigCurrentFilter(parse_raw_value(command, name)?)
+        }
+        "config_current_bandwidth" => {
+            MotorConfigCommand::ConfigCurrentBandwidth(parse_raw_value(command, name)?)
+        }
+        "config_speed_bandwidth" => {
+            MotorConfigCommand::ConfigSpeedBandwidth(parse_raw_value(command, name)?)
+        }
+        "config_encoder_voltage" => {
+            MotorConfigCommand::ConfigEncoderVoltage(parse_raw_value(command, name)?)
+        }
+        "config_bus_thresholds" => {
+            let [on, off] = raw_numbers(command)?;
+            MotorConfigCommand::ConfigBusThresholds { on, off }
+        }
+        "config_current_curve" => {
+            let [low_ehz, low_cutoff, high_ehz, high_cutoff] = raw_numbers(command)?;
+            MotorConfigCommand::ConfigCurrentCurve {
+                low_ehz,
+                low_cutoff,
+                high_ehz,
+                high_cutoff,
+            }
+        }
+        "config_encoder_drag" => {
+            let [rpm, current] = raw_numbers(command)?;
+            MotorConfigCommand::ConfigEncoderDrag { rpm, current }
+        }
         "config_current_pi" => {
             let [d_kp, d_ki, q_kp, q_ki] = raw_numbers(command)?;
-            MotorConfigCommand::ConfigCurrentPi { d_kp, d_ki, q_kp, q_ki }
+            MotorConfigCommand::ConfigCurrentPi {
+                d_kp,
+                d_ki,
+                q_kp,
+                q_ki,
+            }
         }
         "config_speed_pi" => {
             let [kp, ki, output_max] = raw_numbers(command)?;
@@ -406,11 +579,22 @@ fn parse_raw_config_command(command: &str) -> Result<Option<MotorConfigCommand>,
         }
         "config_position_pid" => {
             let [kp, ki, kd, output_max] = raw_numbers(command)?;
-            MotorConfigCommand::ConfigPositionPid { kp, ki, kd, output_max }
+            MotorConfigCommand::ConfigPositionPid {
+                kp,
+                ki,
+                kd,
+                output_max,
+            }
         }
         "config_hfi" => {
             let [voltage, current_filter, kp, ki, speed_filter] = raw_numbers(command)?;
-            MotorConfigCommand::ConfigHfi { voltage, current_filter, kp, ki, speed_filter }
+            MotorConfigCommand::ConfigHfi {
+                voltage,
+                current_filter,
+                kp,
+                ki,
+                speed_filter,
+            }
         }
         "config_observer_flux" => {
             let [gamma, kp, ki] = raw_numbers(command)?;
@@ -420,30 +604,73 @@ fn parse_raw_config_command(command: &str) -> Result<Option<MotorConfigCommand>,
             let [low, high] = raw_numbers(command)?;
             MotorConfigCommand::ConfigObserverTransition { low, high }
         }
-        "config_backup" => {
+        "config_cogging" => {
             let enabled = match (tokens.next(), tokens.next()) {
                 (Some("0"), None) => false,
                 (Some("1"), None) => true,
-                _ => return Err(MotorError::InvalidParameter("config_backup expects exactly 0 or 1".to_string())),
+                _ => {
+                    return Err(MotorError::InvalidParameter(
+                        "config_cogging expects exactly 0 or 1".to_string(),
+                    ))
+                }
             };
-            MotorConfigCommand::ConfigBackup(enabled)
+            MotorConfigCommand::ConfigCogging(enabled)
+        }
+        "clear_cogging" => {
+            if tokens.next().is_some() {
+                return Err(MotorError::InvalidParameter(
+                    "clear_cogging expects no arguments".to_string(),
+                ));
+            }
+            MotorConfigCommand::ClearCogging
         }
         "config_id" => {
-            let id = tokens.next().and_then(|value| value.parse::<u32>().ok())
-                .ok_or_else(|| MotorError::InvalidParameter("config_id expects an unsigned integer".to_string()))?;
+            let id = tokens
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+                .ok_or_else(|| {
+                    MotorError::InvalidParameter(
+                        "config_id expects an unsigned integer".to_string(),
+                    )
+                })?;
             if tokens.next().is_some() {
-                return Err(MotorError::InvalidParameter("config_id expects exactly one argument".to_string()));
+                return Err(MotorError::InvalidParameter(
+                    "config_id expects exactly one argument".to_string(),
+                ));
             }
             MotorConfigCommand::ConfigId(id)
         }
         "config_encoder" => {
-            let error = || MotorError::InvalidParameter("config_encoder expects pole_pairs CW|CCW offset encoder_type".to_string());
-            let pole_pairs = tokens.next().and_then(|v| v.parse::<u32>().ok()).ok_or_else(error)?;
-            let encoder_direction = tokens.next().and_then(|v| crate::config_parser::EncoderDirection::from_str(v).ok()).ok_or_else(error)?;
-            let encoder_offset = tokens.next().and_then(|v| v.parse::<f32>().ok()).ok_or_else(error)?;
-            let encoder_type = tokens.next().and_then(|v| crate::config_parser::EncoderType::from_str(v).ok()).ok_or_else(error)?;
-            if tokens.next().is_some() { return Err(error()); }
-            MotorConfigCommand::ConfigEncoder { pole_pairs, encoder_direction, encoder_offset, encoder_type }
+            let error = || {
+                MotorError::InvalidParameter(
+                    "config_encoder expects pole_pairs CW|CCW offset encoder_type".to_string(),
+                )
+            };
+            let pole_pairs = tokens
+                .next()
+                .and_then(|v| v.parse::<u32>().ok())
+                .ok_or_else(error)?;
+            let encoder_direction = tokens
+                .next()
+                .and_then(|v| crate::config_parser::EncoderDirection::from_str(v).ok())
+                .ok_or_else(error)?;
+            let encoder_offset = tokens
+                .next()
+                .and_then(|v| v.parse::<f32>().ok())
+                .ok_or_else(error)?;
+            let encoder_type = tokens
+                .next()
+                .and_then(|v| crate::config_parser::EncoderType::from_str(v).ok())
+                .ok_or_else(error)?;
+            if tokens.next().is_some() {
+                return Err(error());
+            }
+            MotorConfigCommand::ConfigEncoder {
+                pole_pairs,
+                encoder_direction,
+                encoder_offset,
+                encoder_type,
+            }
         }
         _ => return Ok(None),
     };
@@ -462,7 +689,7 @@ pub struct Motor {
     /// 所有请求（含 raw console）共用一把锁：写与回包必须一一配对。
     request_lock: Mutex<()>,
     telemetry_mode: Mutex<TelemetryMode>,
-    diagnostics: Mutex<(u8, Option<u8>)>,
+    diagnostics: Mutex<Option<u8>>,
     state_report_revision: Mutex<u64>,
     disconnected_emitted: AtomicBool,
     console_handle: Mutex<Option<JoinHandle<()>>>,
@@ -479,7 +706,7 @@ impl Motor {
             app,
             request_lock: Mutex::new(()),
             telemetry_mode: Mutex::new(TelemetryMode::None),
-            diagnostics: Mutex::new((0, None)),
+            diagnostics: Mutex::new(None),
             state_report_revision: Mutex::new(0),
             disconnected_emitted: AtomicBool::new(false),
             console_handle: Mutex::new(None),
@@ -560,7 +787,11 @@ impl Motor {
         } else {
             Ok(())
         };
-        let close_result = self.serial.disconnect().await.map_err(MotorError::SerialError);
+        let close_result = self
+            .serial
+            .disconnect()
+            .await
+            .map_err(MotorError::SerialError);
         self.clear_telemetry().await;
         self.stop_console_loop().await;
         result.and(close_result)
@@ -568,7 +799,12 @@ impl Motor {
 
     fn emit_disconnected(&self) {
         if !self.disconnected_emitted.swap(true, Ordering::Relaxed) {
-            if let Err(e) = self.app.emit("motor-disconnected", DisconnectedEvent { session_id: &self.session_id }) {
+            if let Err(e) = self.app.emit(
+                "motor-disconnected",
+                DisconnectedEvent {
+                    session_id: &self.session_id,
+                },
+            ) {
                 warn!("failed to emit motor-disconnected: {e}");
             }
         }
@@ -576,16 +812,14 @@ impl Motor {
 
     /// Read serial's latest ordered report, rather than replaying a delayed broadcast value.
     pub async fn get_diagnostics(&self) -> MotorDiagnostics {
-        let mut config = self.motor_config.lock().await;
         let mut previous = self.diagnostics.lock().await;
-        let (reported_fault, hfi_state) = self.serial.diagnostics();
-        let fault = reported_fault
-            .or_else(|| config.as_ref().and_then(|c| c.fault))
-            .unwrap_or(previous.0);
-        if let Some(config) = config.as_mut() { config.fault = Some(fault); }
-        let diagnostics = MotorDiagnostics { session_id: self.session_id.clone(), fault, hfi_state };
-        if *previous != (fault, hfi_state) {
-            *previous = (fault, hfi_state);
+        let sensorless_state = self.serial.sensorless_state();
+        let diagnostics = MotorDiagnostics {
+            session_id: self.session_id.clone(),
+            sensorless_state,
+        };
+        if *previous != sensorless_state {
+            *previous = sensorless_state;
             if let Err(e) = self.app.emit("motor-diagnostics", &diagnostics) {
                 warn!("failed to emit motor-diagnostics: {e}");
             }
@@ -612,7 +846,9 @@ impl Motor {
         if let Some(config) = self.motor_config.lock().await.as_mut() {
             config.state = Some(next);
         }
-        if changed { self.emit_state(next); }
+        if changed {
+            self.emit_state(next);
+        }
     }
 
     async fn commit_state(&self, fallback: MotorState, since_revision: u64) {
@@ -620,7 +856,11 @@ impl Motor {
         let next = match self.serial.state_report() {
             Some((revision, state)) => {
                 *consumed = revision;
-                if revision > since_revision { state } else { fallback }
+                if revision > since_revision {
+                    state
+                } else {
+                    fallback
+                }
             }
             None => fallback,
         };
@@ -665,7 +905,7 @@ impl Motor {
                             break;
                         }
                         Ok(line) => {
-                            if matches!(line.split_whitespace().next(), Some("fault" | "hfi_state")) {
+                            if matches!(line.split_whitespace().next(), Some("sensorless_state")) {
                                 this.get_diagnostics().await;
                             }
                             if line.starts_with("state ") {
@@ -740,7 +980,10 @@ impl Motor {
         self.sync_reported_state().await;
         let state = *self.state.lock().await;
         let (command, next_state) = prepare(&state)?;
-        let state_revision = self.serial.state_report().map_or(0, |(revision, _)| revision);
+        let state_revision = self
+            .serial
+            .state_report()
+            .map_or(0, |(revision, _)| revision);
 
         // 订阅必须早于写入：固件回包可能紧随写入之后到达。
         let mut rx = self.serial.recv_event_tx.subscribe();
@@ -841,9 +1084,6 @@ impl Motor {
         }
         {
             let mut cached = self.motor_config.lock().await;
-            // Reports can arrive after the snapshot row but before its ack. Never overwrite
-            // a newer fault report with the earlier get_config value.
-            if let Some(fault) = self.serial.diagnostics().0 { config.fault = Some(fault); }
             *cached = Some(config.clone());
         }
         self.get_diagnostics().await;
@@ -853,7 +1093,6 @@ impl Motor {
             None => self.sync_reported_state().await,
         }
         config.state = Some(*self.state.lock().await);
-        config.fault = self.serial.diagnostics().0.or(config.fault);
         Ok(config)
     }
 
@@ -898,17 +1137,55 @@ impl Motor {
         confirm_write(&snapshot, config_cmd)
     }
 
-    pub async fn set_hfi_enabled(self: &Arc<Self>, enabled: bool) -> Result<(), MotorError> {
-        self.transact(COMMAND_TIMEOUT, |state| prepare_hfi_command(enabled, state), |_| Ok(())).await
+    /// 切换无感接入模式；固件以控制周期为界应用，ack 不代表观测已收敛。
+    pub async fn set_sensorless_mode(
+        self: &Arc<Self>,
+        mode: SensorlessMode,
+    ) -> Result<(), MotorError> {
+        self.transact(
+            COMMAND_TIMEOUT,
+            |state| prepare_sensorless_command(mode, state),
+            |_| Ok(()),
+        )
+        .await
+    }
+
+    /// 查询控制周期已应用的无感模式；固件先回数据行，再回 `ok`。
+    pub async fn get_sensorless_mode(self: &Arc<Self>) -> Result<SensorlessMode, MotorError> {
+        let mut reported = None;
+        self.transact(
+            COMMAND_TIMEOUT,
+            |_state| Ok(("get sensorless mode\r\n".to_string(), None)),
+            |line| {
+                if let Some(value) = line.strip_prefix("sensorless_mode ") {
+                    reported = Some(SensorlessMode::from_str(value.trim()).map_err(|_| {
+                        MotorError::ParseError(format!(
+                            "sensorless_mode: unknown mode `{}`",
+                            value.trim()
+                        ))
+                    })?);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        reported.ok_or_else(|| {
+            MotorError::ParseError("firmware did not report the sensorless mode".to_string())
+        })
     }
 
     /// Firmware acknowledges and resets immediately. Do not send get_config or get_none.
     pub async fn iap(self: &Arc<Self>) -> Result<(), MotorError> {
         let _guard = self.request_lock.lock().await;
-        self.transact_locked(COMMAND_TIMEOUT, prepare_iap_command, |_| Ok(())).await?;
+        self.transact_locked(COMMAND_TIMEOUT, prepare_iap_command, |_| Ok(()))
+            .await?;
         // Called by an invoke/raw request, never by the console task itself.
         self.stop_console_loop().await;
-        let result = self.serial.disconnect().await.map_err(MotorError::SerialError);
+        let result = self
+            .serial
+            .disconnect()
+            .await
+            .map_err(MotorError::SerialError);
         self.clear_telemetry().await;
         self.emit_disconnected();
         result
@@ -931,21 +1208,29 @@ impl Motor {
     ///
     /// 等待期间不持有状态锁；失败时按固件上报的状态回写（不伪造 Ready），
     /// 边界不确定（超时/丢行）时关闭串口而不是继续猜回包。
-    pub async fn calibration(self: &Arc<Self>) -> Result<CalibrationState, MotorError> {
+    pub async fn calibration(
+        self: &Arc<Self>,
+        selection: u8,
+    ) -> Result<CalibrationState, MotorError> {
         let guard = self.request_lock.lock().await;
 
         self.sync_reported_state().await;
         let state = *self.state.lock().await;
-        let state_revision = self.serial.state_report().map_or(0, |(revision, _)| revision);
+        let state_revision = self
+            .serial
+            .state_report()
+            .map_or(0, |(revision, _)| revision);
         if !state.allows_calibration() {
             return Err(MotorError::InvalidState(format!(
                 "calibration is only allowed in Ready state, current state {state}"
             )));
         }
-        let command = MotorCalibrationCommand::Calibration
+        let command = MotorCalibrationCommand::Calibration(selection)
             .to_string(&state)
             .ok_or_else(|| {
-                MotorError::InvalidState(format!("calibration not allowed in state {state}"))
+                MotorError::InvalidParameter(format!(
+                    "calibration selection must be in 1..={CALIBRATION_ALL}"
+                ))
             })?;
 
         let mut rx = self.serial.recv_event_tx.subscribe();
@@ -982,7 +1267,8 @@ impl Motor {
                     match classify_ack(&line) {
                         Some(Ack::Ok) => {
                             started = true;
-                            self.commit_state(MotorState::Calibration, state_revision).await;
+                            self.commit_state(MotorState::Calibration, state_revision)
+                                .await;
                         }
                         Some(Ack::Error(reason)) => {
                             return WaitOutcome::Failed(MotorError::FirmwareError(reason));
@@ -1089,11 +1375,30 @@ impl Motor {
             return self.set_telemetry_mode(mode).await;
         }
 
+        if command == "iap" {
+            return self.iap().await;
+        }
+        if command == "calibration" {
+            return self.calibration(CALIBRATION_ALL).await.map(|_| ());
+        }
+        if let Some(rest) = command.strip_prefix("calibration ") {
+            let selection = rest.parse::<u8>().map_err(|_| {
+                MotorError::InvalidParameter(format!(
+                    "calibration expects a bit mask, got `{rest}`"
+                ))
+            })?;
+            return self.calibration(selection).await.map(|_| ());
+        }
+        if let Some(rest) = command.strip_prefix("set sensorless mode ") {
+            let mode = SensorlessMode::from_str(rest.trim()).map_err(|_| {
+                MotorError::InvalidParameter(format!(
+                    "set sensorless mode expects disabled, bypass or control, got `{rest}`"
+                ))
+            })?;
+            return self.set_sensorless_mode(mode).await;
+        }
+
         match command {
-            "hfi_enable" => return self.set_hfi_enabled(true).await,
-            "hfi_disable" => return self.set_hfi_enabled(false).await,
-            "iap" => return self.iap().await,
-            "calibration" => return self.calibration().await.map(|_| ()),
             "stop" => return self.send_running_command(&MotorRunCommand::Stop).await,
             "clear_fault" => {
                 return self
@@ -1102,6 +1407,10 @@ impl Motor {
             }
             "get_config" => {
                 self.load_config().await?;
+                return Ok(());
+            }
+            "get sensorless mode" => {
+                self.get_sensorless_mode().await?;
                 return Ok(());
             }
             _ => {}
@@ -1113,8 +1422,10 @@ impl Motor {
 
         let name = command.split_whitespace().next().unwrap_or_default();
         match name {
-            "hfi_enable" | "hfi_disable" | "iap" => {
-                return Err(MotorError::InvalidParameter(format!("{name} expects no arguments")));
+            "iap" => {
+                return Err(MotorError::InvalidParameter(format!(
+                    "{name} expects no arguments"
+                )));
             }
             "set_speed" => {
                 let speed = parse_raw_value(command, "set_speed")?;
@@ -1173,8 +1484,9 @@ mod tests {
         // 数据行与无关行不得被当作结束标记。
         assert!(classify_ack("state Ready").is_none());
         assert!(classify_ack("calibration_status running").is_none());
-        assert!(classify_ack("fault 3").is_none());
-        assert!(classify_ack("hfi_state 4").is_none());
+        assert!(classify_ack("sensorless_state 4").is_none());
+        assert!(classify_ack("sensorless_mode bypass").is_none());
+        assert!(classify_ack("cogging valid=1 enabled=0").is_none());
         assert!(classify_ack("errors noted").is_none());
     }
 
@@ -1221,12 +1533,15 @@ mod tests {
                 .is_err()
         );
 
-        assert!(validate_config_command(&MotorConfigCommand::ConfigCurrentPi {
-            d_kp: 0.4,
-            d_ki: 186.0,
-            q_kp: 0.3,
-            q_ki: 150.0,
-        }).is_ok());
+        assert!(
+            validate_config_command(&MotorConfigCommand::ConfigCurrentPi {
+                d_kp: 0.4,
+                d_ki: 186.0,
+                q_kp: 0.3,
+                q_ki: 150.0,
+            })
+            .is_ok()
+        );
 
         assert!(validate_config_command(&MotorConfigCommand::ConfigId(0)).is_ok());
         assert!(validate_config_command(&MotorConfigCommand::ConfigId(MAX_MOTOR_ID)).is_ok());
@@ -1242,7 +1557,11 @@ mod tests {
         parser.parse_line("motor rs=0.1 ld=0.1 lq=0.1 flux=0.003 flux_speed=5000");
         let snapshot = parser.into_motor_config();
 
-        let speed_pi = MotorConfigCommand::ConfigSpeedPi { kp: 0.03, ki: 0.8, output_max: 2.0 };
+        let speed_pi = MotorConfigCommand::ConfigSpeedPi {
+            kp: 0.03,
+            ki: 0.8,
+            output_max: 2.0,
+        };
         assert!(confirm_write(&snapshot, &speed_pi).is_ok());
 
         // 该版本没有上报 HFI：写入已接受，但无法读回确认。
@@ -1311,7 +1630,12 @@ mod tests {
         ] {
             for config in [
                 MotorConfigCommand::ConfigCurrentLimit(10.0),
-                MotorConfigCommand::ConfigCurrentPi { d_kp: 0.4, d_ki: 180.0, q_kp: 0.3, q_ki: 150.0 },
+                MotorConfigCommand::ConfigCurrentPi {
+                    d_kp: 0.4,
+                    d_ki: 180.0,
+                    q_kp: 0.3,
+                    q_ki: 150.0,
+                },
             ] {
                 assert!(matches!(
                     prepare_config_command(&config, &state),
@@ -1334,7 +1658,10 @@ mod tests {
             "config_current_limit 1 2",
             "config_speed_sweep_current 1 2",
         ] {
-            assert!(matches!(parse_raw_config_command(input), Err(MotorError::InvalidParameter(_))));
+            assert!(matches!(
+                parse_raw_config_command(input),
+                Err(MotorError::InvalidParameter(_))
+            ));
         }
         for input in [
             "config_current_pi 0.4 180 0.3 150",
@@ -1343,7 +1670,10 @@ mod tests {
         ] {
             let config = parse_raw_config_command(input).unwrap().unwrap();
             assert!(prepare_config_command(&config, &MotorState::Ready).is_ok());
-            assert!(matches!(prepare_config_command(&config, &MotorState::Fault), Err(MotorError::InvalidState(_))));
+            assert!(matches!(
+                prepare_config_command(&config, &MotorState::Fault),
+                Err(MotorError::InvalidState(_))
+            ));
         }
         for input in [
             "config_current_pi 0 180 0.3 150",
@@ -1353,9 +1683,8 @@ mod tests {
             "config_current_limit inf",
             "config_speed_sweep_current -0.5",
         ] {
-            let result = parse_raw_config_command(input).and_then(|config| {
-                prepare_config_command(&config.unwrap(), &MotorState::Ready)
-            });
+            let result = parse_raw_config_command(input)
+                .and_then(|config| prepare_config_command(&config.unwrap(), &MotorState::Ready));
             assert!(matches!(result, Err(MotorError::InvalidParameter(_))));
         }
     }
@@ -1427,36 +1756,120 @@ mod tests {
 
     #[test]
     fn sensorless_controls_obey_distinct_state_gates() {
-        for state in [MotorState::Initialization, MotorState::Calibration, MotorState::CurrentControl,
-            MotorState::SpeedControl, MotorState::PositionControl, MotorState::Ready, MotorState::Fault, MotorState::Unknown] {
-            let control = matches!(state, MotorState::CurrentControl | MotorState::SpeedControl | MotorState::PositionControl);
-            assert_eq!(prepare_hfi_command(true, &state).is_ok(), control);
-            assert!(prepare_hfi_command(false, &state).is_ok());
-            assert_eq!(prepare_iap_command(&state).is_ok(), state == MotorState::Ready);
+        for state in [
+            MotorState::Initialization,
+            MotorState::Calibration,
+            MotorState::CurrentControl,
+            MotorState::SpeedControl,
+            MotorState::PositionControl,
+            MotorState::Ready,
+            MotorState::Fault,
+            MotorState::Unknown,
+        ] {
+            let control = matches!(
+                state,
+                MotorState::CurrentControl | MotorState::SpeedControl | MotorState::PositionControl
+            );
+            assert!(prepare_sensorless_command(SensorlessMode::Disabled, &state).is_ok());
+            assert_eq!(
+                prepare_sensorless_command(SensorlessMode::Bypass, &state).is_ok(),
+                control
+            );
+            assert!(matches!(
+                prepare_sensorless_command(SensorlessMode::Control, &state),
+                Err(MotorError::InvalidParameter(_))
+            ));
+            assert_eq!(
+                prepare_iap_command(&state).is_ok(),
+                state == MotorState::Ready
+            );
         }
     }
 
     #[test]
-    fn raw_sensorless_configuration_validates_boundaries_and_ready() {
-        for input in ["config_flux_speed 100", "config_flux_speed 3000", "config_speed_filter 100",
-            "config_current_filter 200", "config_speed_pll 50", "config_hfi 0 100 1 2 50",
-            "config_observer_flux 1e12 1e6 1e8", "config_observer_transition 0 1000000", "config_backup 0", "config_backup 1"] {
+    fn raw_configuration_validates_boundaries_and_ready() {
+        for input in [
+            "config_flux_speed 100",
+            "config_flux_speed 3000",
+            "config_speed_filter 100",
+            "config_current_filter 200",
+            "config_hfi 0 100 1 2 50",
+            "config_hfi 1 2000 1 2 50",
+            "config_observer_flux 1e12 1e6 1e8",
+            "config_observer_transition 0 1000000",
+            "config_bus_thresholds 8 6",
+            "config_current_curve 0 200 100 1000",
+            "config_current_bandwidth 5000",
+            "config_speed_bandwidth 100",
+            "config_encoder_voltage 1",
+            "config_encoder_drag 3000 0.5",
+            "config_cogging 1",
+            "config_cogging 0",
+            "clear_cogging",
+        ] {
             let config = parse_raw_config_command(input).unwrap().unwrap();
-            assert!(prepare_config_command(&config, &MotorState::Ready).is_ok(), "{input}");
-            for state in [MotorState::Initialization, MotorState::Calibration, MotorState::CurrentControl,
-                MotorState::SpeedControl, MotorState::PositionControl, MotorState::Fault, MotorState::Unknown] {
-                assert!(matches!(prepare_config_command(&config, &state), Err(MotorError::InvalidState(_))), "{input} in {state}");
+            assert!(
+                prepare_config_command(&config, &MotorState::Ready).is_ok(),
+                "{input}"
+            );
+            for state in [
+                MotorState::Initialization,
+                MotorState::Calibration,
+                MotorState::CurrentControl,
+                MotorState::SpeedControl,
+                MotorState::PositionControl,
+                MotorState::Fault,
+                MotorState::Unknown,
+            ] {
+                assert!(
+                    matches!(
+                        prepare_config_command(&config, &state),
+                        Err(MotorError::InvalidState(_))
+                    ),
+                    "{input} in {state}"
+                );
             }
         }
-        for input in ["config_flux_speed 99", "config_flux_speed 3001", "config_speed_filter 0",
-            "config_current_filter 3.4028235e38", "config_speed_pll 1e20", "config_hfi -1 100 1 2 50",
-            "config_hfi 1 2500 1 2 50", "config_hfi 1 100 0 2 50", "config_hfi 1 100 1 2 2500",
-            "config_observer_flux 1.1e12 1 1", "config_observer_flux 1 1.1e6 1", "config_observer_flux 1 1 1.1e8",
-            "config_observer_transition -1 10", "config_observer_transition 10 10", "config_observer_transition 0 1000001",
-            "config_backup true", "config_backup 2", "config_backup 1 0", "config_hfi 1 100 1 2",
-            "config_observer_flux 1 2 3 4", "config_speed_pll NaN", "config_flux_speed inf"] {
-            let result = parse_raw_config_command(input).and_then(|config| prepare_config_command(&config.unwrap(), &MotorState::Ready));
-            assert!(matches!(result, Err(MotorError::InvalidParameter(_))), "{input}");
+        for input in [
+            "config_flux_speed 99",
+            "config_flux_speed 3001",
+            "config_speed_filter 0",
+            "config_current_filter 3.4028235e38",
+            "config_hfi -1 100 1 2 50",
+            "config_hfi 1 2001 1 2 50",
+            "config_hfi 1 100 0 2 50",
+            "config_hfi 1 100 1 2 2500",
+            "config_observer_flux 1.1e12 1 1",
+            "config_observer_flux 1 1.1e6 1",
+            "config_observer_flux 1 1 1.1e8",
+            "config_observer_transition -1 10",
+            "config_observer_transition 10 10",
+            "config_observer_transition 0 1000001",
+            "config_bus_thresholds 6 6",
+            "config_bus_thresholds 8 0",
+            "config_current_curve 10 200 10 1000",
+            "config_current_curve 0 1000 100 200",
+            "config_current_bandwidth 0",
+            "config_current_bandwidth 5001",
+            "config_speed_bandwidth 101",
+            "config_encoder_voltage 0",
+            "config_encoder_drag 0 0.5",
+            "config_encoder_drag 3001 0.5",
+            "config_encoder_drag 120 0",
+            "config_cogging true",
+            "config_cogging 2",
+            "config_cogging 1 0",
+            "clear_cogging 1",
+            "config_hfi 1 100 1 2",
+            "config_observer_flux 1 2 3 4",
+            "config_flux_speed inf",
+        ] {
+            let result = parse_raw_config_command(input)
+                .and_then(|config| prepare_config_command(&config.unwrap(), &MotorState::Ready));
+            assert!(
+                matches!(result, Err(MotorError::InvalidParameter(_))),
+                "{input}"
+            );
         }
     }
 }

@@ -113,7 +113,7 @@ export default function Plot() {
     <section className="w-full min-h-full min-w-0 flex flex-col border rounded-lg p-4 gap-4" data-testid="plot-page" data-mode={activeMode} data-selected-mode={selectedMode} data-sample-count={history.length} data-visible-count={samples.length} data-paused={Boolean(frozen)} data-session={session}>
       <header>
         <h1 className="text-lg font-semibold">波形图</h1>
-        <p className="text-sm text-muted-foreground">七种数据源互斥；点击直接切换，停止时只选择。停止采集仅发送 get_none，不会停止电机。</p>
+        <p className="text-sm text-muted-foreground">八种数据源互斥；点击直接切换，停止时只选择。观测器三路对比仅在有旁路过渡区样本时输出。停止采集仅发送 get_none，不会停止电机。</p>
       </header>
       <div className="flex flex-wrap items-end gap-3">
         <div className="flex flex-col gap-1 text-sm">

@@ -23,12 +23,16 @@ export const TELEMETRY_SOURCES = {
     unit: "电角度 deg", csvColumns: ["angle_encoder_electrical_deg", "angle_observer_electrical_deg"],
   },
   observer_pos: {
-    name: "观测器电角度", labels: ["编码器电角度", "观测器电角度"], command: "get observer pos",
+    name: "观测器电角度", labels: ["编码器电角度", "观测器电角度"], command: "get_observer_pos",
     unit: "电角度 deg", csvColumns: ["observer_pos_encoder_electrical_deg", "observer_pos_observer_electrical_deg"],
   },
   observer_speed: {
     name: "观测器电气速度", labels: ["编码器电气速度", "观测器电气速度"], command: "get observer speed",
     unit: "电气 rpm", csvColumns: ["observer_speed_encoder_electrical_rpm", "observer_speed_observer_electrical_rpm"],
+  },
+  observer_compare: {
+    name: "观测器三路对比", labels: ["编码器电角度", "HFI 电角度", "磁链观测电角度"], command: "get observer compare",
+    unit: "电角度 deg", csvColumns: ["observer_compare_encoder_electrical_deg", "observer_compare_hfi_electrical_deg", "observer_compare_flux_electrical_deg"],
   },
 } as const satisfies Record<StreamMode, {
   name: string; labels: readonly string[]; command: string; unit: string; csvColumns: readonly string[];

@@ -2,6 +2,7 @@ import { atom, useAtom, useAtomValue } from "jotai";
 import { useEffect } from "react";
 import { motorConfigAtom, motorStateAtom } from "@/stores/motor";
 import {
+  currentFilterCurveDraft,
   motorConfigSchema,
   type CurrentPiConfig,
   type PositionPID,
@@ -13,6 +14,7 @@ import { toast } from "sonner";
 import { PidConfigCard } from "@/components/pid-config-card";
 import { PidConfigLockedCard } from "@/components/pid-config-locked-card";
 import { UnavailableConfigCard } from "@/components/config-unavailable-card";
+import { FirmwareConfigCard } from "@/components/firmware-config-card";
 
 const speedPIAtom = atom<SpeedPI | null>(null);
 const positionPIDAtom = atom<PositionPID | null>(null);
@@ -171,6 +173,70 @@ export default function PidConfig() {
           name="Current PI"
           reason={currentPICapability.reason}
         />
+      )}
+      {motorConfig.current_bandwidth != null ? (
+        <FirmwareConfigCard
+          name="电流环带宽"
+          description="目标带宽单位 Hz，范围 (0, 5000]。仅 Ready，固件在阻感辨识数据齐备时按新带宽重算 d/q 轴 PI 并写入 Flash；初次校准前只保存目标带宽。"
+          value={{ bandwidth: motorConfig.current_bandwidth }}
+          labels={{ bandwidth: "电流环带宽 (Hz)" }}
+          disabled={!ready}
+          command="config_motor_current_bandwidth"
+          args={(v) => ({ bandwidth: v.bandwidth })}
+          validate={(v) =>
+            Number.isFinite(v.bandwidth) && v.bandwidth > 0 && v.bandwidth <= 5000
+              ? undefined
+              : "电流环带宽必须位于 (0, 5000] Hz"
+          }
+        />
+      ) : (
+        <UnavailableConfigCard name="电流环带宽" reason={motorConfig.capabilities.current_bandwidth.reason} />
+      )}
+      {motorConfig.speed_bandwidth != null ? (
+        <FirmwareConfigCard
+          name="速度环带宽"
+          description="目标带宽单位 Hz，范围 (0, 100]。仅 Ready，固件按新旧带宽比例缩放已整定的速度 PI 并写入 Flash；初次校准前只保存目标带宽。Speed PI 的 OutputMax 在上一张卡片单独设置。"
+          value={{ bandwidth: motorConfig.speed_bandwidth }}
+          labels={{ bandwidth: "速度环带宽 (Hz)" }}
+          disabled={!ready}
+          command="config_motor_speed_bandwidth"
+          args={(v) => ({ bandwidth: v.bandwidth })}
+          validate={(v) =>
+            Number.isFinite(v.bandwidth) && v.bandwidth > 0 && v.bandwidth <= 100
+              ? undefined
+              : "速度环带宽必须位于 (0, 100] Hz"
+          }
+        />
+      ) : (
+        <UnavailableConfigCard name="速度环带宽" reason={motorConfig.capabilities.speed_bandwidth.reason} />
+      )}
+      {motorConfig.current_curve ? (
+        <FirmwareConfigCard
+          name="运行电流环滤波曲线"
+          description="两个端点以电角频率（Hz）为横轴、截止频率（Hz）为纵轴，端点之间线性插值。要求 0 ≤ low_ehz < high_ehz、0 < low_cutoff ≤ high_cutoff。仅 Ready，成功写 Flash 并读回。"
+          value={{ ...motorConfig.current_curve }}
+          labels={{
+            low_ehz: "低电角频率 (Hz)",
+            low_cutoff: "低端截止 (Hz)",
+            high_ehz: "高电角频率 (Hz)",
+            high_cutoff: "高端截止 (Hz)",
+          }}
+          disabled={!ready}
+          command="config_motor_current_curve"
+          args={(v) => ({
+            lowEhz: v.low_ehz,
+            lowCutoff: v.low_cutoff,
+            highEhz: v.high_ehz,
+            highCutoff: v.high_cutoff,
+          })}
+          validate={(v) =>
+            currentFilterCurveDraft.safeParse(v).success
+              ? undefined
+              : "曲线必须满足 0 ≤ low_ehz < high_ehz、0 < low_cutoff ≤ high_cutoff，且系数不得溢出"
+          }
+        />
+      ) : (
+        <UnavailableConfigCard name="运行电流环滤波曲线" reason={motorConfig.capabilities.current_curve.reason} />
       )}
     </div>
   );

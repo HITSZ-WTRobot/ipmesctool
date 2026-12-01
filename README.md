@@ -2,46 +2,60 @@
 
 基于 Tauri 2、React 和 Rust 的电机配置与调试工具，串口协议对齐 GPMD_Code 的 `APP/uart_com.cpp`。
 
-## 0.4.0 · 配置读取容错
+## 协议与界面（当前固件）
 
-电调固件版本变化较快，`get_config` 不再要求 14 个 tag 全部存在。
+`get_config` 仍是容错读取：每个写入单元独立读回，缺行、缺字段或非法值只停用该单元，不会导致整次读取失败。`state` 缺失时沿用固件异步上报或 `Unknown`，绝不伪造 `Ready`。前端根据 `issues` 与 `capabilities` 禁用未上报/不可回写的单元并显示原因。
 
-- 每个写入单元（PID、扫频电流、滤波/PLL、HFI、观测器、编码器、备份等）独立读回；缺 tag、缺字段或值非法只停用该单元，不再导致整次读取失败或断开串口。
-- 不填任何默认值。`state` 缺失时沿用固件异步上报或 `Unknown`，绝不伪造 `Ready`。
-- 新增 `issues`（`Missing` / `Malformed` / `OutOfRange`）与 `capabilities`（`available` / `writable` / `reason`）；前端据此禁用未上报功能并显示原因，不再整页报错。
-- 固件接受写入但目标单元无法读回确认时返回 `ConfigReadbackUnavailable`，缓存保留部分快照；前端不把未确认值当成成功。读回值越界只提示、不阻止编辑修正后的草稿。
-- `motor` 拆分为只读 `electrical`（rs/ld/lq/flux）与可写 `flux_speed`；`speed_sweep` 拆分为四个独立单元；`current_pi` 合并为 `{d_kp,d_ki,q_kp,q_ki}`。
+当前识别的配置行与写入单元：
 
-## 0.3.4 · UART 指令同步
-
-以当前固件 `APP/uart_com.cpp` 实际分派为准，与工具原先显式支持的 19 条命令比较：新增支持 **17 条**，现共 **36 条**；原命令无删除或改名。这里比较的是工具协议契约，不推断固件的提交历史。
-
-| 新增命令 | 参数 / 应答与限制 |
+| 读回行 | 可写单元与命令 |
 |---|---|
-| `config_flux_speed <rpm>` | 磁链辨识机械速度幅值，100–3000 rpm |
-| `config_speed_filter <Hz>` / `config_current_filter <Hz>` / `config_speed_pll <Hz>` | 编码器速度滤波、电流滤波、编码器 PLL 自然频率；有限正数且不得使固件单精度系数溢出 |
-| `config_hfi <voltage> <current_filter> <kp> <ki> <speed_filter>` | 电压 ≥ 0 V；两项滤波频率均为 (0, 2500) Hz；Kp/Ki 为有限正数 |
-| `config_observer_flux <gamma> <kp> <ki>` | Gamma ∈ (0, 10¹²]，Kp ∈ (0, 10⁶]，Ki ∈ (0, 10⁸] |
-| `config_observer_transition <low> <high>` | 电气 rpm；0 ≤ low < high ≤ 1000000 |
-| `config_backup <0\|1>` | Ready 下切换运行时备份；启用要求 HFI 电压 > 0；**不写 Flash** |
-| `hfi_enable` / `hfi_disable` | 启用仅限三种控制态，且须满足固件的备份/注入电压条件；禁用允许任意连接状态；均等待 `ok` |
-| `get_hfi` / `get observer flux` / `get observer transition` | 单项配置查询：数据行后仍须等待 `ok`；控制台可直接使用 |
-| `get_angle` / `get observer pos` / `get observer speed` | 三种新增连续流，**无 `ok`**，格式和单位见波形表 |
-| `iap` | 仅 Ready；`ok` 后复位进入 Bootloader。工具直接释放串口供升级程序接管，不发送后续 `get_none` / `get_config`；未提供 Ymodem 镜像上传器 |
+| `state`、`id` | `config_id <0..2047>` |
+| `protection current_limit bus_on bus_off` | `config_current_limit`、`config_bus_thresholds <on> <off>`（`0 < off < on`） |
+| `motor rs ld lq flux flux_speed` | 电气参数只读；`config_flux_speed <100..3000 rpm>` |
+| `current_pi d_kp d_ki q_kp q_ki` | `config_current_pi`，四增益独立且为正 |
+| `speed_pi kp ki outputmax` | `config_speed_pi <kp> <ki> <outputmax>` |
+| `loop_bandwidth current speed` | `config_current_bandwidth <(0,5000] Hz>`、`config_speed_bandwidth <(0,100] Hz>` |
+| `current_curve low_ehz low_cutoff high_ehz high_cutoff` | `config_current_curve`，要求 `0 ≤ low_ehz < high_ehz`、`0 < low_cutoff ≤ high_cutoff` |
+| `speed_sweep iq_amplitude speed_filter current_filter` | `config_speed_sweep_current`、`config_speed_filter`、`config_current_filter` |
+| `position_pid kp ki kd outputmax` | `config_position_pid` |
+| `encoder pole_pairs direction offset type calibration_voltage drag_rpm drag_current` | `config_encoder`、`config_encoder_voltage <V>`、`config_encoder_drag <(0,3000] rpm> <A>` |
+| `hfi voltage current_filter kp ki speed_filter` | `config_hfi`；电流滤波 `(0,2000] Hz`，速度滤波 `(0,2500) Hz` |
+| `observer_flux gamma kp ki` | `config_observer_flux`；范围 `(0,1e12]`、`(0,1e6]`、`(0,1e8]` |
+| `transition low high` | `config_observer_transition`；`0 ≤ low < high ≤ 1e6` 电气 rpm |
+| `cogging valid enabled` | `config_cogging 0\|1`、`clear_cogging`；启用要求有效齿槽表 |
 
-所有新增 `config_*` 命令都仅允许 Ready、校验参数并等待固件确认，成功后读回配置；除 `config_backup` 外均由固件持久化到 Flash。原始控制台与类型化 API 共用这些规则。
+没有 `fault` 或 `backup` 配置行，也没有 `config_backup`、`hfi_enable`、`hfi_disable`、`config_speed_pll` 命令。
 
-`get_config` 由原 9 个必需数据 tag 扩展到 **14 个 tag + 最终 `ok`**：新增 `fault`、`hfi`、`observer_flux`、`transition`、`backup`；`motor` 新增 `flux`（Wb）、`flux_speed`（机械 rpm），`speed_sweep` 新增 `speed_filter`、`current_filter`、`pll_frequency`（Hz）。缺少新增字段或读到非法值会报错，不填充旧版默认值。固件 UART 文档遗漏了实际输出的 `fault` / `backup`，此处按源码处理。
+### 无感接入
 
-异步上报新增 `fault <flags>`（1=过流、2=编码器，可组合）及 `hfi_state <n>`：0=Bypass、1=Starting、2=Observing、3=VoltageLimit、4=Invalid。界面显示真实报告，命令确认不代表观测器已经收敛。校准新增 `flux_forward`、`flux_reverse`、`flux_stopping` 阶段和 `result magnet_flux=<值> Wb`，最终成功仍以报告结束分隔线为准。
+- `set sensorless mode disabled|bypass|control`：失能允许任意连接状态；旁路仅限 `CurrentControl` / `SpeedControl` / `PositionControl` 且 HFI 电压 > 0；`control` 为固件预留，返回 `error unsupported`。`get sensorless mode` 返回已应用模式。
+- 模式在控制周期生效，应答不代表观测收敛。停机、反馈无效或观测保护触发时固件自动恢复失能。
+- 异步上报 `sensorless_state <n>`：0=失能直通、1=旁路启动、2=旁路观测、3=电压受限后失能、4=观测无效后失能。诊断接口与事件使用 `{sessionId,sensorlessState}`。
+- HFI、磁链观测器和过渡区配置仍仅 Ready 可写，且要求观测处于失能。
 
-入口：“校准 → 校准参数”提供磁链辨识速度和三项滤波/PLL；新增“观测器”页提供 HFI、磁链观测器、过渡区、运行时备份及 HFI 启停；设备信息显示磁链、故障旗标及 HFI 状态。磁链辨识会让电机双向旋转。
+### 校准
 
-## 0.3.3
+`calibration [mask]` 的选择位：
 
-- 适配最新 UART 配置：新增单相绝对电流过流保护阈值，电流 PI 改为独立 d/q 四参数。
-- 速度环辨识扫频电流移至“校准 → 校准参数”；过流保护位于“设备信息 → 电流保护”。
-- 本次发布同时包含波形历史、测量和 CSV 导出功能，使用方式见下文。
+| 位 | 辨识项 | 结果 |
+|---|---|---|
+| 1 | 电机参数 | Rs、d/q 轴电感、电流 PI、永磁磁链 |
+| 2 | 速度环 | 速度 PI |
+| 4 | 编码器 | 极对数、方向、正反转非线性、电角度偏移 |
+| 8 | 齿槽补偿 | 4096 点齿槽表 |
+
+省略选择位等同于 15。启动 `ok` 只表示接受；阶段与结果通过分隔块异步上报，成功以终态块的结束分隔线为准。阶段包括 `pole_pairs_alignment`、`pole_pairs_detection`、`nonlinear_forward`、`nonlinear_reverse`、`offset_forward_scan`、`offset_reverse_scan`、`resistance_identification`、`d_axis_inductance_identification`、`q_axis_inductance_identification`、`speed_sweep`、`flux_forward`、`flux_reverse`、`cogging_forward`、`cogging_reverse`。成功后固件在主循环自动保存；协议没有独立 Flash 应答。
+
+## 界面结构
+
+侧栏分组：
+
+- **设备**：设备信息（ID、过流保护、母线上下电阈值、电气参数只读）。
+- **电机配置**：环路参数（Position PID、Speed PI、Current PI、电流/速度环带宽、运行电流环滤波曲线）、编码器（编码器配置、校准拖动电压、强拖参数、齿槽补偿）、校准（辨识项组合与校准参数）、无感观测（模式切换、HFI、磁链观测器、过渡区、旁路调试说明）。
+- **调试**：波形图、串口数据。
+
+PID 编辑保留电流环解锁确认。所有固件写入仅 Ready 可用，保存后重新读取配置；目标单元无法读回确认时返回 `ConfigReadbackUnavailable`，不会把未确认值当成成功。
 
 ## 开发与验证
 
@@ -54,22 +68,20 @@ bun test src/lib/telemetry-history.test.ts src/lib/telemetry-export.test.ts
 cargo test --manifest-path src-tauri/Cargo.toml --lib
 ```
 
+bun 是唯一支持的包管理器。Rust 回归覆盖配置容错、参数范围、状态边界、校准报告、遥测帧与流/应答隔离；Bun 回归覆盖分块历史与原始单位 CSV。
+
 ## 串口交互
 
-- 连接使用 460800 baud，先发送 `get_none` 停止遗留数据流，再执行 `get_config` 校验设备与配置格式。普通命令以 CRLF 结束，必须收到 `ok` 才确认成功；`error parameter/state/flash/internal/command` 会显示具体原因。下述数据流切换命令没有应答，仅确认主机已写出。
-- 配置快照包含固件状态/故障旗标、uint32 设备 ID、单相过流保护阈值、Rs/Ld/Lq/磁链及辨识速度、电流/速度/位置环参数、扫频电流与滤波/PLL、编码器、HFI、磁链观测器、过渡区和运行时备份。14 个配置 tag 全部必需，读取等待末尾 `ok`，缺字段或非法值不会被当作成功。
-- 配置写入仅允许 `Ready` 状态；除运行时 `config_backup` 外，固件自动写 Flash，无需独立保存。设备 ID 写入范围为 **0–2047**（标准 FDCAN ID），不是整个 uint32 范围。电流 PI 使用 `config_current_pi <d_kp> <d_ki> <q_kp> <q_ki>`，四个增益独立、均须为有限正数；界面保留解锁确认，保存后展示固件实际读回值，不再共用一组 d/q 增益。速度环辨识扫频电流 `config_speed_sweep_current <A>` 使用 q 轴正弦幅值，必须大于 0，入口为“校准 → 校准参数”。
-- “设备信息 → 电流保护”设置 `config_current_limit <A>`：任一相电流绝对值超过该阈值会触发过流保护并进入 `Fault`，**不是电流给定的软限幅，也不是速度 PI 的 OutputMax**。阈值必须为有限正数。固件不强制扫频幅值与保护阈值的大小关系，设置时应考虑实际相电流。保存等待固件确认及配置读回；Flash 错误会显示失败，不伪造成功。
-- 编码器支持 `AS5600`、`MT6701_IIC`、`MT6701_SPI`、`AS5047P`，方向 `CW/CCW`，极对数 1–255，偏移为电角度 rad。
-- 控制支持速度（rpm）、累计机械位置（度）、q 轴电流（A）、停止，以及 `Fault` 状态下清除故障。界面选择 rad/s 或 rad 时会换算为固件所需单位。
-- 校准启动的 `ok` 不代表完成；工具持续读取阶段、结果及失败阶段，包含磁链正转、反转和停机，直到终态报告结束。成功后由固件主循环自动保存参数；协议没有独立的保存结果应答。
-- 串口控制台可以发送单行原始命令，并保留最新 5000 行 TX/RX。普通命令与应答串行处理；超时或普通应答接收丢行时关闭连接，避免迟到应答错配下一条命令。连续流不占用普通应答通道。
-
-当前固件 UART 不提供母线电压设置或 Rs/Ld/Lq/磁链手动写入；这些入口与手动保存功能仍不提供。电流/速度滤波与编码器 PLL 设置已支持，不再属于缺失功能。
+- 连接使用 460800 baud，先发送 `get_none` 停止遗留数据流，再执行 `get_config` 校验设备。普通命令以 CRLF 结束，必须收到 `ok` 才确认成功；`error command/state/parameter/flash/internal/table/unsupported` 会显示具体原因。连续流切换命令没有应答，仅确认主机已写出。
+- 配置写入仅允许 `Ready`。除上述明确说明外，固件自动写 Flash，无需独立保存。设备 ID 写入范围是 **0–2047**（标准 FDCAN ID）。
+- 过流阈值 `config_current_limit` 是任一相电流绝对值的保护阈值，超过后进入 `Fault`，不是指令软限幅。母线阈值写入后固件按新阈值重新校零。
+- 编码器支持 `AS5600`、`MT6701_IIC`、`MT6701_SPI`、`AS5047P`，方向 `CW/CCW`，极对数 1–255，偏移为电角度 rad（界面可切换 deg）。
+- 控制支持机械速度（rpm）、累计机械位置（度）、q 轴电流（A）、停止，以及 `Fault` 状态下清除故障。界面选择 rad/s 或 rad 时会换算为固件单位。
+- 串口控制台可发送单行原始命令，保留最新 5000 行 TX/RX。普通命令与应答串行处理；超时或普通应答丢行时关闭连接，避免迟到应答错配。连续流不占用普通应答通道。`iap` 收到 `ok` 后固件复位进入 Bootloader，工具直接释放串口，不再发送 `get_none`/`get_config`。
 
 ## 波形图
 
-在侧栏打开“波形图”，点击七个平铺的数据源按钮，再点击“开始采集”。采集中点击另一个源即可单击切换；停止或断连时只切换查看的源，不会自动开始采集。七种数据源互斥，并非同步采集：
+八种数据源互斥，并非同步采集；点击直接切换，停止或断连时只选择源：
 
 | 模式 | 命令 | 帧格式 | 单位 |
 |---|---|---|---|
@@ -78,20 +90,13 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 | 机械速度 | `get_speed` | `speed:给定,反馈` | rpm，界面可切换 rad/s |
 | 累计机械位置 | `get_position` | `position:给定,反馈` | deg，界面可切换 rad |
 | 电角度 | `get_angle` | `angle:编码器,观测器` | 电角度 deg |
-| 观测器电角度 | `get observer pos` | `observer_pos:编码器,观测器` | 电角度 deg；当前固件数值与 `get_angle` 相同 |
+| 观测器电角度 | `get_observer_pos` | `observer_pos:编码器,观测器` | 电角度 deg |
 | 观测器电气速度 | `get observer speed` | `observer_speed:编码器,观测器` | 电气 rpm，不按极对数换算 |
+| 观测器三路对比 | `get observer compare` | `observer_compare:编码器,HFI,磁链` | 电角度 deg；仅旁路过渡区有样本时发送 |
 
-- “停止采集”只发送 `get_none`，**不会停止电机**；停机仍使用底部 `Stop`。七种采集选择加停止共八个流控制命令都没有 `ok`，页面显示的是主机写出状态，不是固件确认；串口控制台发送这些命令也遵循同一规则。新增电角度/电气速度保持协议单位，不受机械单位开关影响，也不按极对数换算。
-- 固件最多按 1 kHz 节拍输出。横轴为本次连接的**主机单调接收时间**，不是设备采样时间；UART 带宽和调度会影响实际间隔。
-- 显示时间窗仍为 **1/5/10 秒**，与历史保留长度独立。历史默认保留 **5 分钟**，可选 1/5/10/15 分钟；所有源按本次连接最新接收时间滚动淘汰旧点，保留完整采样值。延长只影响后续保留，不能恢复已淘汰数据。分块缓存避免每批复制全部历史，绘图只转换当前窗口的数据。
-- “暂停查看”冻结当前源的历史快照，后台采集仍在继续，可拖动历史滑块；即使实时缓存继续淘汰旧点，快照也保持不变。“跟随最新”恢复实时查看。切换源会退出暂停；“清空全部波形”清除四种源和暂停视图，不停止采集。
-- 悬停读取采样时间和各曲线数值；点击图形依次选择 A、B，显示 **Δt 和各曲线 Δ值**，第三次点击重新选 A，也可用方向键移动、回车选点。游标保存实际采样点，移出显示窗口后仍保留读数并提示超窗；可用“清除测量”重置。
-- 每条曲线可独立隐藏；Y 轴可自动缩放或输入有限的最小/最大值后“应用固定 Y”，最小值必须小于最大值。窗口统计包含各曲线的最小值、最大值、均值、峰峰值，隐藏曲线仍参与统计。切换源、单位或新会话会重置测量及源相关轴设置。
-- “导出 CSV…”打开原生保存对话框：可导出当前源全部历史（暂停时为冻结快照）、当前可见窗口，或所有源的实时历史。文件含 UTF-8 BOM、列名单位、原始行和完整精度数值；使用协议原始 **A / 机械 rpm / 机械 deg / 电角度 deg / 电气 rpm**，不随界面单位改变。18 列分别保留机械量和各电气量，不能混用；所有源按主机接收时间合并为同一文件，不适用的信号列留空；取消保存不写文件。
-- 断开连接停止采集，但**保留最后会话的历史**，仍可切源、暂停回看和导出；新连接开始时清空旧历史，不混合不同连接的时间轴。原生 `get_telemetry_state` 返回 `{sessionId,mode}`；遥测、模式和断连事件携带同一会话 ID，迟到的旧会话事件不会进入新历史或断开新连接。
-- 后端待发队列最多 256 点、约每 33 ms 批量送往前端；消费不及时会淘汰最旧待发点，不影响普通命令应答，历史不能恢复串口或队列已丢失的样本。普通连接关闭前尽力发送 `get_none`；IAP 确认后直接释放串口，不再发送任何应用指令。
-
-
-协议回归测试覆盖 14-tag 配置完整性、新参数范围/状态边界、过流阈值与独立 d/q 增益、旧二参数电流 PI 拒绝、校准终态与失败报告、HFI/IAP 状态限制、应答识别、七种波形帧解析、高频流与应答隔离和旧状态广播防回放；Bun 回归覆盖分块历史/快照及跨源 CSV 顺序、精度、转义与电气单位隔离。PTY 和模拟 Tauri 桥接不能替代真实电机的过流保护、HFI 收敛、控制、波形时序与双向磁链校准验收。
-
-本次验证：`bun run build` 通过；Rust 协议回归 40 项、Bun 历史/CSV 回归 5 项全部通过；lint 为 0 error / 15 warning。真实 Rust/Tauri + PTY 冒烟覆盖八个新增配置写入/读回、非法范围拦截、Flash 错误后的事务恢复、HFI 状态限制、ACK 期间 Fault 优先、三种无应答流的事件、异步诊断、磁链校准终态与 IAP 交接。记录确认 `iap` 是最后一条写入，之后可重新打开串口；浏览器用模拟 Tauri 桥接验证表单、会话隔离、草稿生命周期、七源图形和原单位 CSV。
+- “停止采集”只发送 `get_none`，不会停止电机；停机使用底部 `Stop`。九个流控制命令都没有 `ok`，页面显示主机写出状态。
+- 横轴为本次连接的主机单调接收时间，不是设备采样时间。
+- 显示时间窗为 1/5/10 秒；历史默认保留 5 分钟，可选 1/5/10/15 分钟，按最新接收时间滚动淘汰。
+- “暂停查看”冻结当前源快照，后台仍采集；切换源退出暂停。历史、测量、固定/自动 Y 轴、隐藏曲线与窗口统计行为不变。
+- CSV 导出支持当前源全部历史（暂停时为快照）、可见窗口或所有源实时历史，使用原生保存对话框。文件含 UTF-8 BOM、完整精度协议单位与原始行；断开连接后仍可回看和导出。
+- 后端待发队列最多 256 点，约每 33 ms 批量送往前端；消费不及时会淘汰最旧待发点，不影响普通命令应答。

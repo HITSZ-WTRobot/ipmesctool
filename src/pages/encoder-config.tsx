@@ -5,7 +5,7 @@ import type {
   WritableEncoderDirection,
   WritableEncoderType,
 } from "@/motor.ts";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { motorConfigAtom, motorStateAtom } from "@/stores/motor.ts";
 import {
   Card,
@@ -32,6 +32,8 @@ import {
 import { AngleUnit, useAngleConverter } from "@/components/unit.tsx";
 import { useDegAtom } from "@/stores/angle.ts";
 import { UnavailableConfigCard } from "@/components/config-unavailable-card";
+import { FirmwareConfigCard } from "@/components/firmware-config-card";
+import { encoderDragDraft, motorConfigSchema } from "@/motor.ts";
 import { invoke } from "@tauri-apps/api/core";
 
 const encoderConfigAtom = atom<EncoderConfigType | null>(null);
@@ -42,6 +44,20 @@ export default function EncoderConfig() {
   const useDeg = useAtomValue(useDegAtom);
   const state = useAtomValue(motorStateAtom);
   const ready = state === "Ready";
+  const [coggingPending, setCoggingPending] = useState(false);
+
+  const runCoggingAction = async (action: "enable" | "disable" | "clear") => {
+    setCoggingPending(true);
+    try {
+      if (action === "clear") await invoke("clear_motor_cogging");
+      else await invoke("config_motor_cogging", { enabled: action === "enable" });
+      setMotorConfig(motorConfigSchema.parse(await invoke("get_motor_config")));
+    } catch (e) {
+      toast.error(`齿槽补偿操作失败: ${e}`);
+    } finally {
+      setCoggingPending(false);
+    }
+  };
 
   const refresh = useCallback(() => {
     const saved = motorConfig?.encoder_config;
@@ -262,6 +278,83 @@ export default function EncoderConfig() {
           </ButtonGroup>
         </CardContent>
       </Card>
+      {motorConfig.encoder_voltage != null ? (
+        <FirmwareConfigCard
+          name="编码器校准拖动电压"
+          description="编码器极对数、方向及偏移校准时的 d 轴拖动电压，单位 V，必须为有限正数。仅 Ready，成功写 Flash 并读回。"
+          value={{ voltage: motorConfig.encoder_voltage }}
+          labels={{ voltage: "拖动电压 (V)" }}
+          disabled={!ready}
+          command="config_motor_encoder_voltage"
+          args={(v) => ({ voltage: v.voltage })}
+          validate={(v) =>
+            Number.isFinite(v.voltage) && v.voltage > 0
+              ? undefined
+              : "编码器校准拖动电压必须为有限正数"
+          }
+        />
+      ) : (
+        <UnavailableConfigCard name="编码器校准拖动电压" reason={motorConfig.capabilities.encoder_voltage.reason} />
+      )}
+      {motorConfig.encoder_drag ? (
+        <FirmwareConfigCard
+          name="编码器非线性辨识强拖"
+          description="正反转 I/F 强拖的机械转速幅值范围 (0, 3000] rpm，虚拟 q 轴强拖电流必须为正。校准启动时固件还会检查电流小于过流阈值且电流 PI 可用。仅 Ready，成功写 Flash 并读回。"
+          value={{ ...motorConfig.encoder_drag }}
+          labels={{ rpm: "强拖转速 (rpm)", current: "强拖电流 (A)" }}
+          disabled={!ready}
+          command="config_motor_encoder_drag"
+          args={(v) => ({ rpm: v.rpm, current: v.current })}
+          validate={(v) =>
+            encoderDragDraft.safeParse(v).success
+              ? undefined
+              : "强拖转速必须位于 (0, 3000] rpm，强拖电流必须为正"
+          }
+        />
+      ) : (
+        <UnavailableConfigCard name="编码器非线性辨识强拖" reason={motorConfig.capabilities.encoder_drag.reason} />
+      )}
+      {motorConfig.cogging ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">齿槽补偿</CardTitle>
+          </CardHeader>
+          <CardContent className="text-sm flex flex-col gap-3">
+            <p>
+              补偿表：{motorConfig.cogging.valid ? "有效（与当前编码器基准匹配）" : "无效或未生成"}；
+              当前补偿：{motorConfig.cogging.enabled ? "已启用" : "已禁用"}。
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                onClick={() => void runCoggingAction("enable")}
+                disabled={!ready || coggingPending || !motorConfig.cogging.valid || motorConfig.cogging.enabled}
+              >
+                启用补偿
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => void runCoggingAction("disable")}
+                disabled={!ready || coggingPending || !motorConfig.cogging.enabled}
+              >
+                禁用补偿
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={() => void runCoggingAction("clear")}
+                disabled={!ready || coggingPending}
+              >
+                清除补偿表
+              </Button>
+            </div>
+            <p className="text-muted-foreground">
+              启用要求固件已有有效的齿槽表；没有表时固件返回 error table。清除会擦除补偿表与表头。
+              写入成功后配置会自动刷新，启用状态保存在 Flash。
+            </p>
+          </CardContent>
+        </Card>
+      ) : (
+        <UnavailableConfigCard name="齿槽补偿" reason={motorConfig.capabilities.cogging.reason} />
+      )}
     </div>
   );
 }

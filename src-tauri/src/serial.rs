@@ -2,10 +2,10 @@ use crate::command::MotorState;
 use crate::exit_signal::ExitSignal;
 use crate::telemetry::{is_telemetry_line, parse_frame, TelemetrySample};
 use log::{debug, error};
+use parking_lot::Mutex as QueueMutex;
 use std::collections::VecDeque;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use parking_lot::Mutex as QueueMutex;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,7 +29,8 @@ pub struct SerialDevice {
     recv_loop_handle: Mutex<Option<JoinHandle<()>>>,
     recv_loop_exit_signal: Arc<ExitSignal>,
     telemetry: QueueMutex<VecDeque<TelemetrySample>>,
-    diagnostics: QueueMutex<(Option<u8>, Option<u8>)>,
+    /// 最近一次 `sensorless_state` 上报（0=失能, 1=启动, 2=观测, 3=电压受限, 4=无效）。
+    sensorless_state: QueueMutex<Option<u8>>,
     state_report: QueueMutex<Option<(u64, MotorState)>>,
 }
 
@@ -47,7 +48,7 @@ impl SerialDevice {
             recv_loop_handle: Mutex::new(None),
             recv_loop_exit_signal: ExitSignal::new(),
             telemetry: QueueMutex::new(VecDeque::with_capacity(TELEMETRY_CAPACITY)),
-            diagnostics: QueueMutex::new((None, None)),
+            sensorless_state: QueueMutex::new(None),
             state_report: QueueMutex::new(None),
         })
     }
@@ -150,11 +151,11 @@ impl SerialDevice {
                         *report = Some((revision, state));
                     }
                 }
-                if let Ok(value) = value.parse::<u8>() {
-                    match tag {
-                        "fault" if value <= 3 => self.diagnostics.lock().0 = Some(value),
-                        "hfi_state" if value <= 4 => self.diagnostics.lock().1 = Some(value),
-                        _ => {}
+                if tag == "sensorless_state" {
+                    if let Ok(value) = value.parse::<u8>() {
+                        if value <= 4 {
+                            *self.sensorless_state.lock() = Some(value);
+                        }
                     }
                 }
             }
@@ -162,9 +163,9 @@ impl SerialDevice {
         }
     }
 
-    /// Latest valid reports for this connection, updated before response broadcast.
-    pub fn diagnostics(&self) -> (Option<u8>, Option<u8>) {
-        *self.diagnostics.lock()
+    /// Latest valid sensorless diagnostic for this connection, updated before broadcast.
+    pub fn sensorless_state(&self) -> Option<u8> {
+        *self.sensorless_state.lock()
     }
 
     /// Latest received state and its serial-order revision, independent of receiver lag.
@@ -234,14 +235,20 @@ mod tests {
         serial.receive_line("ok", 10.0);
         assert_eq!(replies.try_recv().unwrap(), "state Ready");
         assert_eq!(replies.try_recv().unwrap(), "ok");
-        assert!(matches!(replies.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert!(matches!(
+            replies.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
 
         let mut samples = Vec::new();
         serial.drain_telemetry(&mut samples);
         assert_eq!(samples.len(), TELEMETRY_CAPACITY);
         for (offset, sample) in samples.iter().enumerate() {
             assert_eq!(sample.mode, TelemetryMode::Iabc);
-            assert_eq!(sample.time, (10_000 - TELEMETRY_CAPACITY + offset) as f64 / 1000.0);
+            assert_eq!(
+                sample.time,
+                (10_000 - TELEMETRY_CAPACITY + offset) as f64 / 1000.0
+            );
             assert_eq!(sample.values, TelemetryValues::Three([1.0, -2.0, 3.0]));
             assert_eq!(sample.raw, "iabc:1.000,-2.000,3.000");
         }
@@ -266,23 +273,28 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_preserve_valid_state_and_remain_console_visible() {
+    fn sensorless_state_preserves_valid_state_and_remains_console_visible() {
         let serial = SerialDevice::new("unused".to_owned(), 115200);
         let mut replies = serial.recv_event_tx.subscribe();
-        assert_eq!(serial.diagnostics(), (None, None));
-        for line in ["fault 3", "hfi_state 4"] {
+        assert_eq!(serial.sensorless_state(), None);
+        for line in ["sensorless_state 0", "sensorless_state 4"] {
             serial.receive_line(line, 0.0);
             assert_eq!(replies.try_recv().unwrap(), line);
         }
-        assert_eq!(serial.diagnostics(), (Some(3), Some(4)));
-        for line in ["fault 4", "fault -1", "fault 0 extra", "hfi_state 5", "hfi_state NaN"] {
+        assert_eq!(serial.sensorless_state(), Some(4));
+        for line in [
+            "sensorless_state 5",
+            "sensorless_state -1",
+            "sensorless_state 0 extra",
+            "sensorless_state NaN",
+            "sensorless_mode bypass",
+        ] {
             serial.receive_line(line, 0.0);
             assert_eq!(replies.try_recv().unwrap(), line);
-            assert_eq!(serial.diagnostics(), (Some(3), Some(4)));
+            assert_eq!(serial.sensorless_state(), Some(4));
         }
-        serial.receive_line("fault 0", 0.0);
-        serial.receive_line("hfi_state 0", 0.0);
-        assert_eq!(serial.diagnostics(), (Some(0), Some(0)));
+        serial.receive_line("sensorless_state 2", 0.0);
+        assert_eq!(serial.sensorless_state(), Some(2));
     }
 
     #[test]

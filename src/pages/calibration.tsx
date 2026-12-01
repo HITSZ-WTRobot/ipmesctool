@@ -21,21 +21,32 @@ import { UnavailableConfigCard } from "@/components/config-unavailable-card";
 const FILTER_SETTINGS = [
   { field: "speed_filter", capability: "speed_filter", name: "编码器速度滤波", command: "config_motor_speed_filter" },
   { field: "current_filter", capability: "current_filter", name: "电流滤波", command: "config_motor_current_filter" },
-  { field: "speed_pll", capability: "speed_pll", name: "编码器速度 PLL 自然频率", command: "config_motor_speed_pll" },
 ] as const;
 
+/** 固件 calibration 选择位；1 电机参数、2 速度环、4 编码器、8 齿槽补偿。 */
+const CALIBRATION_SELECTIONS = [
+  { bit: 1, name: "电机参数", detail: "相电阻、d/q 轴电感、电流 PI、永磁磁链" },
+  { bit: 2, name: "速度环参数", detail: "速度扫频与速度 PI" },
+  { bit: 4, name: "编码器", detail: "极对数、方向、非线性、电角度偏移" },
+  { bit: 8, name: "齿槽补偿", detail: "位置闭环正反向扫描生成 4096 点表" },
+] as const;
+
+/** 完整校准的执行顺序；单项校准只会经过所选阶段。 */
 const CALIBRATION_STAGES = [
-  ["pole_pairs_alignment", "极对数对齐"],
-  ["pole_pairs_detection", "极对数辨识"],
-  ["offset_forward_scan", "编码器偏移正向扫描"],
-  ["offset_reverse_scan", "编码器偏移反向扫描"],
   ["resistance_identification", "相电阻辨识"],
   ["d_axis_inductance_identification", "d 轴电感辨识"],
-  ["q_axis_inductance_identification", "q 轴电感辨识"],
+  ["q_axis_inductance_identification", "q 轴电感与电流 PI 计算"],
+  ["pole_pairs_alignment", "极对数对齐"],
+  ["pole_pairs_detection", "极对数与方向辨识"],
+  ["nonlinear_forward", "非线性辨识正转"],
+  ["nonlinear_reverse", "非线性辨识反转"],
+  ["offset_forward_scan", "编码器偏移正向扫描"],
+  ["offset_reverse_scan", "编码器偏移反向扫描"],
   ["speed_sweep", "速度环扫频辨识"],
   ["flux_forward", "磁链正转辨识：按设定机械速度正向旋转"],
   ["flux_reverse", "磁链反转辨识：反向旋转并核对双向结果"],
-  ["flux_stopping", "磁链辨识停机：等待低速稳定后提交结果"],
+  ["cogging_forward", "齿槽补偿正向扫描"],
+  ["cogging_reverse", "齿槽补偿反向扫描"],
   ["complete", "完成"],
 ] as const;
 
@@ -62,6 +73,7 @@ export default function Calibration() {
   } : null, [config]);
   const setMotorState = useSetAtom(motorStateAtom);
   const [calibrating, setCalibrating] = useState<boolean>(false);
+  const [selection, setSelection] = useState(15);
   const [calState, setCalState] = useState<CalibrationState | null>(null);
   const stageIndex = CALIBRATION_STAGES.findIndex(([stage]) => stage === calState?.stage);
   const calStateRef = useRef<CalibrationState | null>(null);
@@ -81,7 +93,7 @@ export default function Calibration() {
   }, []);
 
   const startCalibration = useCallback(async () => {
-    if (!connected || state !== "Ready" || calibrating) return;
+    if (!connected || state !== "Ready" || calibrating || selection === 0) return;
     try {
       setLocked(true);
       setCalibrating(true);
@@ -94,7 +106,7 @@ export default function Calibration() {
       // 确保在发送命令前已订阅 calibration-state，随后固件先回 ok、再异步上报各阶段。
       // 契约：motor_calibration -> Result<CalibrationState, String>，成功时返回终态完整 payload。
       await listenReadyRef.current;
-      const terminal = await invoke<CalibrationState>("motor_calibration");
+      const terminal = await invoke<CalibrationState>("motor_calibration", { selection });
       calStateRef.current = terminal;
       setCalState(terminal);
       if (terminal.status === "failed") {
@@ -131,7 +143,7 @@ export default function Calibration() {
         toast.error(`校准失败，请检查设备或串口输出：${err}`);
       }
     }
-  }, [connected, state, calibrating, setLocked, setPage, setConfig, setMotorState]);
+  }, [connected, state, calibrating, selection, setLocked, setPage, setConfig, setMotorState]);
 
   if (!connected) {
     return <div>电机未连接</div>;
@@ -172,7 +184,7 @@ export default function Calibration() {
               validate={(v) => {
                 const frequency = Math.fround(v.frequency);
                 const angular = Math.fround(Math.fround(2 * Math.PI) * frequency);
-                return frequency > 0 && Number.isFinite(field === "speed_pll" ? Math.fround(angular * angular) : angular)
+                return frequency > 0 && Number.isFinite(angular)
                   ? undefined : "频率必须为有限正数且不能使固件单精度系数溢出";
               }}
             /> : <UnavailableConfigCard key={field} name={name} reason={config.capabilities[capability].reason} />
@@ -184,15 +196,44 @@ export default function Calibration() {
           <CardTitle>电机校准</CardTitle>
         </CardHeader>
         <CardContent>
-          <div className="space-y-2 m-2">
+          <div className="space-y-3 m-2">
+            <div>
+              <p className="font-medium mb-2">本次辨识项（固件按位组合执行）</p>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {CALIBRATION_SELECTIONS.map(({ bit, name, detail }) => (
+                  <label key={bit} className="flex items-start gap-2 rounded-md border p-2">
+                    <input
+                      type="checkbox"
+                      className="mt-1"
+                      checked={(selection & bit) !== 0}
+                      disabled={calibrating}
+                      onChange={(event) =>
+                        setSelection((previous) =>
+                          event.target.checked ? previous | bit : previous & ~bit,
+                        )
+                      }
+                    />
+                    <span>
+                      <span className="font-medium">{name}</span>
+                      <span className="block text-xs text-muted-foreground">{detail}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+              <p className="text-xs text-muted-foreground mt-1">
+                选择值 {selection}（全选 15）。单项可单独执行；编码器项包含极对数/方向、正反转非线性和偏移，
+                齿槽补偿在所有已选阶段最后执行。
+              </p>
+            </div>
             <p>
-              即将开始电机校准。校准包含磁链的正转与反转辨识，电机会双向旋转，请确保电机已牢固固定，同时具备自由旋转空间。
+              即将开始电机校准。所选阶段可能让电机双向旋转或逐点保持，请确保电机已牢固固定，同时具备自由旋转空间。
             </p>
             <p>
               请确保供电稳定并在整个校准过程中保持软件运行，以避免异常中断或设备损坏。
             </p>
             <p>
-              校准成功后会识别 Rs / Ld / Lq 和永磁磁链 magnet_flux（Wb）等参数；固件随后请求保存 Flash，软件不会将校准完成视为独立的 Flash 写入确认。
+              电机参数会识别 Rs / Ld / Lq、电流 PI 和永磁磁链 magnet_flux（Wb）；编码器项会写入极对数、方向与偏移；
+              速度环项会更新速度 PI。固件在成功后请求保存 Flash，软件不会将校准完成视为独立的 Flash 写入确认。
             </p>
             <p className="text-red-600 font-bold">
               不要手贱先右键再点击 “重新加载” 。
@@ -241,7 +282,7 @@ export default function Calibration() {
           <Button
             variant="destructive"
             onClick={startCalibration}
-            disabled={calibrating || state !== "Ready"}
+            disabled={calibrating || state !== "Ready" || selection === 0}
           >
             {calibrating && <Spinner className="mr-2" />}开始校准
           </Button>
@@ -249,6 +290,9 @@ export default function Calibration() {
             <span className="text-xs text-muted-foreground">
               仅当电机处于 Ready 状态时才能开始校准（当前：{state}）
             </span>
+          )}
+          {selection === 0 && (
+            <span className="text-xs text-destructive">至少选择一个辨识项。</span>
           )}
         </CardFooter>
       </Card>

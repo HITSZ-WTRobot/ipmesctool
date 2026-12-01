@@ -10,14 +10,19 @@ const CAPABILITY_LABELS: Record<keyof Capabilities, string> = {
   flux_speed: "磁链辨识速度",
   speed_filter: "速度滤波",
   current_filter: "电流滤波",
-  speed_pll: "速度 PLL",
   current_limit: "过流保护阈值",
+  bus_thresholds: "母线上下电阈值",
+  current_bandwidth: "电流环带宽",
+  speed_bandwidth: "速度环带宽",
+  current_curve: "运行电流环滤波曲线",
   motor_id: "电机 ID",
   encoder_config: "编码器配置",
+  encoder_voltage: "编码器校准拖动电压",
+  encoder_drag: "编码器强拖参数",
   hfi: "HFI 高频注入",
   observer_flux: "磁链观测器",
   transition: "观测器过渡区",
-  backup: "运行时备份",
+  cogging: "齿槽补偿",
 };
 
 /**
